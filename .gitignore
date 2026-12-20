@@ -1,0 +1,6 @@
+/.qualification/
+/go.work
+/go.work.sum
+/mtc-web-server
+/state/
+*.tmp

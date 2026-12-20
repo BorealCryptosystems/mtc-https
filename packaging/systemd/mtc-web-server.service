@@ -1,0 +1,44 @@
+[Unit]
+Description=MTC subscriber HTTPS and ACME HTTP-01 server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mtc
+Group=mtc
+RuntimeDirectory=mtc-web-server
+RuntimeDirectoryMode=0700
+StateDirectory=mtc-web-credential mtc-web-credential-anchor mtc-web-trust mtc-web-trust-anchor
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/mtc-web-server \
+  --domain=SUBSCRIBER-DOMAIN \
+  --http-listen=:80 --https-listen=:443 \
+  --control-socket=/run/mtc-web-server/control.sock --control-timeout=10s \
+  --page-file=/etc/mtc-web-server/page.html \
+  --credential-state=/var/lib/mtc-web-credential \
+  --credential-anchor=/var/lib/mtc-web-credential-anchor/highwater \
+  --trust-config=/var/lib/mtc-web-trust/policy.db \
+  --trust-anchor=/var/lib/mtc-web-trust-anchor/highwater.db \
+  --trust-identity=PINNED-CA-LOG-IDENTITY \
+  --max-policy-bytes=1048576 --max-checkpoint-bytes=1048576 \
+  --max-landmark-bytes=8388608 --max-active-landmarks=1024 \
+  --max-tile-requests=32768 --max-entry-bundle-bytes=67108864 \
+  --distribution-timeout=10s --max-checkpoint-age=24h --max-future-skew=1m \
+  --recovery-timeout=30s --recovery-interval=30s
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=20s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
