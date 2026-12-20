@@ -33,6 +33,31 @@ go build -mod=readonly -trimpath -o mtc-web-server ./cmd/mtc-web-server
 The resulting `mtc-web-server` binary supports both the subscriber and SNI
 router modes. The build does not install or start a service.
 
+## Additional checks
+
+The Linux/amd64 tests exercise a local Unix socket, signed MTCs, HTTPS
+distribution on loopback and a TLS client that pins the expected certificate
+bytes. They install both representations, reopen the stores and check that
+revocation blocks selection. The CA and mirror files use independent signing
+keys on one local HTTPS origin. These tests require no external CA.
+
+Persistence tests use Linux `O_PATH` directory descriptors to make `fsync`
+fail after each rename. They check recovery of the visible files on reopen.
+They do not simulate physical power loss or storage hardware behavior.
+
+Run the following in the same workspace as the development build. The race
+detector needs a C compiler. CI runs each fuzz target for ten seconds with
+two workers. These short runs complement the seed cases in `go test`. Use
+longer runs for more coverage. Never add real keys to the seed corpus.
+
+```sh
+CGO_ENABLED=1 go test -mod=readonly -count=1 -race ./...
+go test -mod=readonly -run='^$' -fuzz='^FuzzReadFrame$' -fuzztime=10s -parallel=2 ./internal/control
+go test -mod=readonly -run='^$' -fuzz='^FuzzDecodeRequest$' -fuzztime=10s -parallel=2 ./internal/control
+go test -mod=readonly -run='^$' -fuzz='^FuzzParseBundle$' -fuzztime=10s -parallel=2 ./internal/identity
+go test -mod=readonly -run='^$' -fuzz='^FuzzKeyPair$' -fuzztime=10s -parallel=2 ./internal/identity
+```
+
 ## Subscriber process
 
 Run as a dedicated unprivileged Linux UID. Create separate owner-only 0700

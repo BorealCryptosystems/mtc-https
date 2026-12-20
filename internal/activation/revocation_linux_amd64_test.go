@@ -47,6 +47,7 @@ func requireSuccess(t *testing.T, err error) {
 }
 
 type distribution struct {
+	mux        *http.ServeMux
 	policy     transport.PublicTrustPolicyV2
 	ca, mirror *mldsa.PrivateKey
 	issuer     *x509.Certificate
@@ -54,8 +55,8 @@ type distribution struct {
 	path       string
 }
 
-// Serve real signed files over loopback HTTPS. No checkpoint is published,
-// so subtree retrieval exercises a failure after CRL authentication.
+// Serve real signed files over loopback HTTPS. Checkpoints are opt-in so tests can
+// interrupt subtree retrieval immediately after CRL authentication.
 func newDistribution(t *testing.T) *distribution {
 	t.Helper()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -119,7 +120,7 @@ func newDistribution(t *testing.T) *distribution {
 		Limits: certificate.DefaultLimits(),
 	}
 	return &distribution{
-		policy: policy, ca: ca, mirror: mirror, issuer: issuer, now: now, path: filepath.Join(dir, "crl"),
+		mux: mux, policy: policy, ca: ca, mirror: mirror, issuer: issuer, now: now, path: filepath.Join(dir, "crl"),
 	}
 }
 
@@ -184,23 +185,27 @@ func (d *distribution) issue(t *testing.T, index uint64) (control.Request, []byt
 
 func (d *distribution) manager(t *testing.T) (*Manager, string) {
 	t.Helper()
+	m, digest := d.openManager(t, newStatePaths(t), true)
+	requireSuccess(t, m.Restore(t.Context()))
+	return m, digest
+}
+
+func (d *distribution) openManager(t *testing.T, paths statePaths, bootstrap bool) (*Manager, string) {
+	t.Helper()
 	payload, err := transport.EncodePublicTrustPolicyV2(d.policy, d.now, 1<<20)
 	requireSuccess(t, err)
 	_, trust, err := transport.DecodePublicTrustPolicyV2(payload, d.now, 1<<20)
 	requireSuccess(t, err)
 	id, err := certificate.TrustStateIdentity(trust)
 	requireSuccess(t, err)
-	privateDir := func() string {
-		path := t.TempDir()
-		requireSuccess(t, os.Chmod(path, 0700))
-		return path
-	}
-	state, err := truststate.Open(filepath.Join(privateDir(), "config"), filepath.Join(privateDir(), "anchor"), id, 1<<20)
+	state, err := truststate.Open(paths.config, paths.trustAnchor, id, 1<<20)
 	requireSuccess(t, err)
 	t.Cleanup(func() { requireSuccess(t, state.Close()) })
 	digest := sha256.Sum256(payload)
-	requireSuccess(t, state.Bootstrap(1, digest, payload, transport.ValidatePublicTrustPolicyForIdentity(id, 1, 1<<20)))
-	store, err := generation.Open(privateDir(), filepath.Join(privateDir(), "anchor"))
+	if bootstrap {
+		requireSuccess(t, state.Bootstrap(1, digest, payload, transport.ValidatePublicTrustPolicyForIdentity(id, 1, 1<<20)))
+	}
+	store, err := generation.Open(paths.state, paths.credentialAnchor)
 	requireSuccess(t, err)
 	t.Cleanup(func() { requireSuccess(t, store.Close()) })
 	manager, err := New(credential.Verifier{
@@ -212,7 +217,6 @@ func (d *distribution) manager(t *testing.T) (*Manager, string) {
 		},
 	}, store, "127.0.0.1:0", []byte("test"), nil)
 	requireSuccess(t, err)
-	requireSuccess(t, manager.Restore(t.Context()))
 	t.Cleanup(func() { requireSuccess(t, manager.Shutdown(context.Background())) })
 	return manager, hex.EncodeToString(digest[:])
 }
@@ -227,11 +231,16 @@ func checkHandshake(t *testing.T, m *Manager, der []byte, want bool) {
 
 func handshakeOn(t *testing.T, m *Manager, raw net.Conn, der []byte, want bool) {
 	t.Helper()
+	handshakeFor(t, m, raw, der, want, m.validated.Trust.CAID)
+}
+
+func handshakeFor(t *testing.T, m *Manager, raw net.Conn, der []byte, want bool, ids ...[]byte) *mtctls.Conn {
+	t.Helper()
 	requireSuccess(t, raw.SetDeadline(time.Now().Add(5*time.Second)))
 	seen := false
 	client := mtctls.Client(raw, &mtctls.Config{
 		ServerName: m.Verifier.Domain, MinVersion: mtctls.VersionTLS13,
-		RequestedTrustAnchorIDs: [][]byte{m.validated.Trust.CAID},
+		RequestedTrustAnchorIDs: ids,
 		// Pin the exact signed MTC instead of applying conventional PKIX validation.
 		InsecureSkipVerify: true,
 		VerifyConnection: func(state mtctls.ConnectionState) error {
@@ -247,6 +256,7 @@ func handshakeOn(t *testing.T, m *Manager, raw net.Conn, der []byte, want bool) 
 	if (err == nil) != want || seen != want {
 		t.Fatalf("handshake success wanted %t, peer seen %t, error %v", want, seen, err)
 	}
+	return client
 }
 
 func TestRevocationIndependentOfCandidate(t *testing.T) {
