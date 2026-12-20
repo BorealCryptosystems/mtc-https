@@ -11,7 +11,7 @@ before choosing listener addresses.
 
 ## Development build
 
-Use Go 1.27.4 on Linux/amd64. The server uses Bigfoot CA's Go workspace,
+Use Go 1.27.5 or later on Linux/amd64. The server uses Bigfoot CA's Go workspace,
 including its local module replacements. Start in an empty directory with
 read access to the server repository. The following commands use a dedicated
 Bigfoot CA checkout because `go work edit` changes its `go.work` file.
@@ -19,7 +19,7 @@ Bigfoot CA checkout because `go work edit` changes its `go.work` file.
 ```sh
 git clone https://github.com/BorealCryptosystems/mtc-https.git server
 git clone https://github.com/BorealCryptosystems/bigfoot-ca.git bigfoot-ca
-git -C bigfoot-ca checkout --detach e215fa605f55ebdb8b0ecf08d990f7a3e1560633
+git -C bigfoot-ca checkout --detach e6e1a3e6870c484dfe8c4fa56391e8111d297be2
 cd server
 export GOWORK="$(cd ../bigfoot-ca && pwd)/go.work"
 export CGO_ENABLED=0 GOTOOLCHAIN=local
