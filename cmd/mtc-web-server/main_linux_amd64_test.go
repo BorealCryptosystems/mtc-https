@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/BorealCryptosystems/mtc-https/internal/challenge"
@@ -300,4 +301,54 @@ func TestTrustPathsRefuseSharedOrOpenDirectory(t *testing.T) {
 	if err := checkTrustPaths(configPath, anchorPath); err == nil {
 		t.Fatal("hardlinked trust domains accepted")
 	}
+}
+
+func TestOptionalCRLRefresh(t *testing.T) {
+	args := strings.Fields(`
+ --domain example.test --http-listen :80 --https-listen :443 --page-file page
+ --control-socket /run/test.sock --control-timeout 1s
+ --credential-state /state --credential-anchor /anchor/high
+ --trust-config /trust/state --trust-anchor /anchor/trust --trust-identity test
+ --max-policy-bytes 1024 --max-checkpoint-bytes 1024 --max-landmark-bytes 1024
+ --max-active-landmarks 1 --max-tile-requests 1 --max-entry-bundle-bytes 1024
+ --distribution-timeout 1s --max-checkpoint-age 1m --max-future-skew 0s
+ --recovery-timeout 1s --recovery-interval 1s`)
+	config, err := parseOptions(args)
+	if err != nil || config.crlRefreshInterval != 0 {
+		t.Fatalf("polling default: %v", err)
+	}
+	refreshCRLs(t.Context(), nil, config.crlRefreshInterval, config.distributionTimeout)
+	for _, value := range []string{"-1s", "10ms", "invalid"} {
+		if _, err := parseOptions(append(args, "--crl-refresh-interval", value)); err == nil {
+			t.Fatalf("accepted %s", value)
+		}
+	}
+	config, err = parseOptions(append(args, "--crl-refresh-interval", "5m"))
+	if err != nil || config.crlRefreshInterval != 5*time.Minute {
+		t.Fatal("refresh interval ignored")
+	}
+}
+
+func TestCRLTimerWaitsBetweenAttempts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		start := time.Now()
+		var attempts []time.Duration
+		refreshCRLs(ctx, func(attempt context.Context) error {
+			attempts = append(attempts, time.Since(start))
+			deadline, ok := attempt.Deadline()
+			if !ok || time.Until(deadline) != 5*time.Second {
+				t.Fatal("missing distribution deadline")
+			}
+			time.Sleep(2 * time.Second)
+			if len(attempts) == 2 {
+				cancel()
+			}
+			return nil
+		}, time.Second, 5*time.Second)
+		if len(attempts) != 2 || attempts[0] != time.Second || attempts[1] != 4*time.Second {
+			t.Fatalf("unexpected refresh times %v", attempts)
+		}
+	})
 }

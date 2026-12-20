@@ -45,6 +45,11 @@ HTTPS only after validating the certificate against its pinned trust policy
 and verifying that the TLS private key matches the certificate. It can then
 add the landmark-relative representation without restarting.
 
+The server applies newly authenticated revocation information even when it
+rejects a replacement certificate. [Periodic CRL refresh](INSTALL.md#crl-refresh)
+is optional and disabled by default. If the current CRL expires, new TLS
+handshakes fail until the server validates fresh evidence.
+
 Boreal Chromium
 is an experimental browser that lets you inspect the Trust Anchor IDs it
 advertised, the certificate it received and how it verified that certificate.

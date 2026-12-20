@@ -87,6 +87,36 @@ mtc-web-server --domain subscriber.example.net \
   --recovery-interval RECOVERY-INTERVAL
 ```
 
+## CRL refresh
+
+By default the server checks the certificate revocation list (CRL) during
+live credential verification and recovery. It does not poll. To enable
+periodic checks, add `--crl-refresh-interval 5m` to the server command.
+The flag accepts a Go duration. Zero disables polling. Positive values
+must be at least one second to limit request frequency.
+
+Choose a delay that leaves time for retries before the issuer's
+`NextUpdate`. Include the distribution timeout and time spent waiting for
+other installations. The first check waits one interval after recovery.
+Each subsequent interval starts after the previous attempt finishes.
+With a credential in memory, each attempt uses the pinned HTTPS CRL URL
+and transport roots under `--distribution-timeout`. No subscriber key or
+certificate is sent. Checks do not overlap, reload policy or fetch landmarks.
+Shutdown cancels the loop.
+
+A failed fetch never extends validity. Check the service log and local
+`status` if refresh fails. New handshakes stop at the earliest of certificate
+expiry, policy expiry and CRL `NextUpdate`. A newer authenticated CRL applies
+even if the installation that fetched it fails. A revoked certificate or
+an advance without usable evidence suspends both representations and makes
+`status` unavailable. Existing TLS sessions are not terminated.
+
+After restoring distribution, a successful refresh can resume service if
+the credential is still valid. With polling disabled, arrange live
+reverification before expiry, for example by a supervised restart while
+distribution is available. An exact retry of an active operation does not
+fetch a CRL. Replace a revoked certificate with a newer valid issuance.
+
 ## Activation and recovery
 
 The process needs the ability to bind ports 80 and 443 when those addresses
@@ -111,6 +141,18 @@ generation and is not a disk-integrity probe.
 If the local clock moves before the certificate's `NotBefore`, new TLS
 handshakes and the active `status` response are refused until time is valid
 again; the persisted generation is not rewritten.
+The control timeout covers socket I/O, waiting for the activation lock
+and admission to the durable update. Blocking filesystem calls may finish
+later. After the anchor rename, the server completes or reconciles the
+update even if the client has timed out. Check status and retry the exact
+operation before assuming that an acknowledgement was lost.
+
+After the new generation, anchor and current pointer are durable, the server
+removes the superseded generation file. Recovery also checks older files in
+`versions/`. A cleanup warning requires inspection of that directory and its
+permissions. Do not delete the anchored version. File removal cannot erase
+backups, snapshots, hard links or residual storage blocks.
+
 Credential generation and trust anchors require separate
 backup domains; restoring all domains coherently to older copies is a
 remaining operator risk.

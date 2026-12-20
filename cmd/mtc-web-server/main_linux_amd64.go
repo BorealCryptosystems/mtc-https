@@ -58,6 +58,7 @@ type options struct {
 	maxTileRequests     int
 	maxEntryBundleBytes int64
 	distributionTimeout time.Duration
+	crlRefreshInterval  time.Duration
 	maxCheckpointAge    time.Duration
 	maxFutureSkew       time.Duration
 	recoveryTimeout     time.Duration
@@ -90,7 +91,7 @@ func parseOptions(args []string) (options, error) {
 	flags.StringVar(&config.httpListen, "http-listen", "", "explicit HTTP-01 TCP address")
 	flags.StringVar(&config.controlSocket, "control-socket", "", "absolute local Unix socket path")
 	flags.DurationVar(&config.controlTimeout, "control-timeout", 0,
-		"maximum local control operation duration")
+		"control deadline through admission to durable commit")
 	flags.StringVar(&config.httpsListen, "https-listen", "", "explicit MTC HTTPS TCP address")
 	flags.StringVar(&config.pageFile, "page-file", "", "static HTML file")
 	flags.StringVar(&config.credentialState, "credential-state", "", "owner-only credential state directory")
@@ -104,6 +105,7 @@ func parseOptions(args []string) (options, error) {
 	flags.IntVar(&config.maxActiveLandmarks, "max-active-landmarks", 0, "maximum active landmarks")
 	flags.IntVar(&config.maxTileRequests, "max-tile-requests", 0, "maximum tile requests")
 	flags.Int64Var(&config.maxEntryBundleBytes, "max-entry-bundle-bytes", 0, "maximum public entry bundle bytes")
+	flags.DurationVar(&config.crlRefreshInterval, "crl-refresh-interval", 0, "delay between pinned CRL checks (0 disables, minimum 1s)")
 	flags.DurationVar(&config.distributionTimeout, "distribution-timeout", 0, "maximum public fetch duration")
 	flags.DurationVar(&config.maxCheckpointAge, "max-checkpoint-age", 0, "maximum accepted checkpoint age")
 	flags.DurationVar(&config.maxFutureSkew, "max-future-skew", -1, "maximum future checkpoint skew")
@@ -125,6 +127,7 @@ func parseOptions(args []string) (options, error) {
 		config.maxTileRequests <= 0 || config.maxTileRequests > 32768 ||
 		config.maxEntryBundleBytes <= 0 || config.maxEntryBundleBytes > 64<<20 ||
 		config.distributionTimeout <= 0 ||
+		(config.crlRefreshInterval != 0 && config.crlRefreshInterval < time.Second) ||
 		config.maxCheckpointAge <= 0 || config.maxFutureSkew < 0 ||
 		config.recoveryTimeout <= 0 || config.recoveryInterval <= 0 {
 		return options{}, errors.New("all MTC listener, trust, distribution, recovery and state parameters are required")
@@ -201,6 +204,7 @@ func run(ctx context.Context, args []string) error {
 		defer close(recovered)
 		recoverCredentials(runCtx, manager, config.recoveryTimeout,
 			config.recoveryInterval)
+		refreshCRLs(runCtx, manager.Refresh, config.crlRefreshInterval, config.distributionTimeout)
 	}()
 	result := serve(runCtx, httpListener, controlListener, store,
 		config.controlTimeout, manager, manager.Failures())
@@ -294,6 +298,30 @@ func recoverCredentials(ctx context.Context, manager *activation.Manager,
 			}
 			return
 		case <-timer.C:
+		}
+	}
+}
+
+// Use a fixed delay after each attempt. Slow requests cannot pile up or
+// trigger a burst of catch-up requests when the distributor recovers.
+func refreshCRLs(ctx context.Context, refresh func(context.Context) error, interval, timeout time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			attempt, cancel := context.WithTimeout(ctx, timeout)
+			err := refresh(attempt)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				log.Print("MTC CRL refresh failed or active certificate unavailable")
+			}
+			timer.Reset(interval)
 		}
 	}
 }

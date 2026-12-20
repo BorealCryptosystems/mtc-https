@@ -71,7 +71,6 @@ type Server struct {
 	domain     string
 	caID       []byte
 	logNumber  uint16
-	page       []byte
 	onMetric   func(HandshakeMetric)
 	nextID     atomic.Uint64
 }
@@ -90,14 +89,15 @@ type helloPolicy struct {
 // NewStandalone serves one standalone MTC representation. The configured
 // policy supplies the independently selected CA ID and expected DNS name.
 // It validates startup inputs, copies the certificate, CA ID and page bytes, and
-// returns an error on invalid configuration. onMetric is optional; when set,
+// returns an error on invalid configuration. admit must be safe for concurrent
+// use and must reject superseded trust. onMetric is optional; when set,
 // it is called concurrently once per closed connection and should finish promptly.
 func NewStandalone(domain string, standalone mtctls.Certificate,
 	trust certificate.Trust, validUntil time.Time, page []byte,
-	onMetric func(HandshakeMetric),
+	onMetric func(HandshakeMetric), admit func() bool,
 ) (*Server, error) {
 	return newServer(domain, standalone, nil, 0, trust, validUntil,
-		time.Time{}, page, onMetric)
+		time.Time{}, page, onMetric, admit)
 }
 
 // NewBoth preloads both representations of one issuance. The landmark number
@@ -106,7 +106,7 @@ func NewStandalone(domain string, standalone mtctls.Certificate,
 func NewBoth(domain string, standalone, relative mtctls.Certificate,
 	landmarkNumber uint64, trust certificate.Trust, validUntil,
 	landmarkExpires time.Time, page []byte,
-	onMetric func(HandshakeMetric),
+	onMetric func(HandshakeMetric), admit func() bool,
 ) (*Server, error) {
 	relativeID, err := certificate.LandmarkTrustAnchorID(trust.CAID,
 		trust.LogNumber, landmarkNumber)
@@ -114,16 +114,16 @@ func NewBoth(domain string, standalone, relative mtctls.Certificate,
 		return nil, errors.New("invalid landmark trust anchor ID")
 	}
 	return newServer(domain, standalone, &relative, landmarkNumber,
-		trust, validUntil, landmarkExpires, page, onMetric)
+		trust, validUntil, landmarkExpires, page, onMetric, admit)
 }
 
 func newServer(domain string, standalone mtctls.Certificate,
 	relative *mtctls.Certificate, landmarkNumber uint64,
 	trust certificate.Trust, validUntil, landmarkExpires time.Time, page []byte,
-	onMetric func(HandshakeMetric),
+	onMetric func(HandshakeMetric), admit func() bool,
 ) (*Server, error) {
 	trust.CAID = bytes.Clone(trust.CAID)
-	if domain == "" || !isASCIIName(domain) ||
+	if admit == nil || domain == "" || !isASCIIName(domain) ||
 		len(page) == 0 || len(page) > maxPageBytes ||
 		!validUntil.After(time.Now()) ||
 		(relative != nil && !landmarkExpires.After(time.Now())) ||
@@ -188,7 +188,6 @@ func newServer(domain string, standalone mtctls.Certificate,
 		domain:    domain,
 		caID:      bytes.Clone(trust.CAID),
 		logNumber: trust.LogNumber,
-		page:      bytes.Clone(page),
 		httpServer: &http.Server{
 			// Failed handshakes are reported by the metric callback. The
 			// default HTTP logger includes remote addresses and ClientHello data.
@@ -216,6 +215,9 @@ func newServer(domain string, standalone mtctls.Certificate,
 		SessionTicketsDisabled: true,
 		Certificates:           available,
 		GetConfigForClient: func(clientHello *mtctls.ClientHelloInfo) (*mtctls.Config, error) {
+			if !admit() {
+				return nil, errors.New("MTC trust snapshot superseded")
+			}
 			relativeActive, err := hello.check(clientHello)
 			if err != nil {
 				return nil, err
@@ -246,6 +248,10 @@ func newServer(domain string, standalone mtctls.Certificate,
 				selected = &standaloneCopy
 			} else {
 				return nil, errors.New("MTC demo client requested no available anchor")
+			}
+			// An accepted socket may still be using a superseded TLS config.
+			if !admit() {
+				return nil, errors.New("MTC trust snapshot superseded")
 			}
 			if tracked, ok := hello.Conn.(*trackingConn); ok {
 				tracked.setSelection(representation, selected.Certificate)
@@ -282,45 +288,13 @@ func selectionWindow(now, validUntil, landmarkExpires time.Time,
 	return base, base && hasRelative && now.Before(landmarkExpires)
 }
 
-// ReplaceStandalone installs a fully checked standalone identity for future
-// connections. Already accepted connections keep their immutable TLS config.
-func (s *Server) ReplaceStandalone(standalone mtctls.Certificate,
-	trust certificate.Trust, validUntil time.Time,
-) error {
-	return s.replace(standalone, nil, 0, trust, validUntil, time.Time{})
-}
-
-// ReplaceBoth installs two checked representations of the same issuance.
-// The caller must independently authenticate the landmark before invoking it.
-func (s *Server) ReplaceBoth(standalone, relative mtctls.Certificate,
-	landmarkNumber uint64, trust certificate.Trust, validUntil,
-	landmarkExpires time.Time,
-) error {
-	return s.replace(standalone, &relative, landmarkNumber, trust,
-		validUntil, landmarkExpires)
-}
-
-func (s *Server) replace(standalone mtctls.Certificate,
-	relative *mtctls.Certificate, landmarkNumber uint64,
-	trust certificate.Trust, validUntil, landmarkExpires time.Time,
-) error {
-	if s == nil || !bytes.Equal(s.caID, trust.CAID) ||
-		s.logNumber != trust.LogNumber {
-		return errors.New("MTC replacement changes the configured authority")
-	}
-	var candidate *Server
-	var err error
-	if relative == nil {
-		candidate, err = NewStandalone(s.domain, standalone, trust,
-			validUntil, s.page,
-			s.onMetric)
-	} else {
-		candidate, err = NewBoth(s.domain, standalone, *relative,
-			landmarkNumber, trust, validUntil, landmarkExpires,
-			s.page, s.onMetric)
-	}
-	if err != nil {
-		return err
+// Replace publishes an already checked candidate for future connections.
+// Existing sockets retain their configuration and its live admission check.
+func (s *Server) Replace(candidate *Server) error {
+	if s == nil || candidate == nil || s.domain != candidate.domain ||
+		!bytes.Equal(s.caID, candidate.caID) || s.logNumber != candidate.logNumber ||
+		candidate.tlsConfig.Load() == nil {
+		return errors.New("incompatible MTC replacement")
 	}
 	s.tlsConfig.Store(candidate.tlsConfig.Load())
 	return nil

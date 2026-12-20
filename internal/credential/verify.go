@@ -33,6 +33,8 @@ type Assertions struct {
 }
 
 type Validated struct {
+	// Water identifies the immutable revocation snapshot used for this selection.
+	Water           *truststate.CRLHighWater
 	Standalone      mtctls.Certificate
 	Relative        *mtctls.Certificate
 	Trust           certificate.Trust
@@ -49,6 +51,8 @@ type Validated struct {
 }
 
 type Verifier struct {
+	// OnEvidence runs synchronously before candidate-specific checks can fail.
+	OnEvidence   func(Evidence)
 	Domain       string
 	State        *truststate.Store
 	Distribution transport.PublicDistributionClient
@@ -72,12 +76,16 @@ func (v Verifier) Standalone(ctx context.Context, keyPEM,
 	if err != nil {
 		return Validated{}, err
 	}
-	leaf, err := public.VerifyStandalone(bundle.LeafDER)
-	if err != nil || identity.VerifyName(leaf, v.Domain) != nil {
-		return Validated{}, ErrCredential
-	}
 	current, err := public.CurrentTrust()
 	if err != nil || !sameTrustIdentity(trust, current) {
+		return Validated{}, ErrCredential
+	}
+	evidence, err := v.observe(policy, digest, current)
+	if err != nil {
+		return Validated{}, err
+	}
+	leaf, err := public.VerifyStandalone(bundle.LeafDER)
+	if err != nil || identity.VerifyName(leaf, v.Domain) != nil {
 		return Validated{}, ErrCredential
 	}
 	identity, err := identity.KeyPair(bundle, keyPEM)
@@ -95,6 +103,7 @@ func (v Verifier) Standalone(ctx context.Context, keyPEM,
 	}
 	return Validated{
 		Standalone: identity, Trust: current, Leaf: leaf,
+		Water:     &evidence.water,
 		LogNumber: log, Index: index, Serial: serial,
 		TBSDigest: tbs, PolicyDigest: digest, ValidUntil: until,
 	}, nil
@@ -116,6 +125,14 @@ func (v Verifier) Relative(ctx context.Context, prior Validated,
 		return Validated{}, ErrCredential
 	}
 	subtree, err := v.Distribution.FetchTrustedSubtree(ctx, prior.Index)
+	if err != nil {
+		return Validated{}, err
+	}
+	current, err := subtree.CurrentTrust()
+	if err != nil || !sameTrustIdentity(prior.Trust, current) {
+		return Validated{}, ErrCredential
+	}
+	evidence, err := v.observe(policy, digest, current)
 	if err != nil {
 		return Validated{}, err
 	}
@@ -142,10 +159,6 @@ func (v Verifier) Relative(ctx context.Context, prior Validated,
 	if _, err := subtree.VerifyStandalone(prior.Standalone.Certificate[0]); err != nil {
 		return Validated{}, ErrCredential
 	}
-	current, err := subtree.CurrentTrust()
-	if err != nil || !sameTrustIdentity(prior.Trust, current) {
-		return Validated{}, ErrCredential
-	}
 	relative, err := identity.KeyPair(bundle, keyPEM)
 	if err != nil {
 		return Validated{}, ErrCredential
@@ -157,6 +170,7 @@ func (v Verifier) Relative(ctx context.Context, prior Validated,
 	credential := prior
 	credential.Relative = &relative
 	credential.Trust = current
+	credential.Water = &evidence.water
 	credential.Leaf = leaf
 	credential.LandmarkID = assertion.LandmarkID
 	credential.LandmarkNumber = number

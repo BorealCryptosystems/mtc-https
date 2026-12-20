@@ -8,6 +8,7 @@ package generation
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -80,6 +81,7 @@ type Store struct {
 	anchorName string
 	lockFile   *os.File
 	mu         sync.Mutex
+	swept      bool
 }
 
 func Open(stateDir, anchorPath string) (*Store, error) {
@@ -123,6 +125,13 @@ func Open(stateDir, anchorPath string) (*Store, error) {
 			_ = versions.Close()
 		}
 	}()
+	versionsInfo, err := versions.Stat()
+	if err != nil || os.SameFile(versionsInfo, anchorInfo) {
+		return nil, ErrState
+	}
+	if err := state.Sync(); err != nil {
+		return nil, err
+	}
 	fd, err := syscall.Openat(int(state.Fd()), ".lock",
 		syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
@@ -216,13 +225,22 @@ func makeAnchor(record Record, digest string) anchor {
 // generation on validation refusal. A write error after the anchor advance
 // is an uncertain result; the caller must Recover before further installs.
 func (s *Store) Commit(record Record) (string, error) {
-	if s == nil || !validRecord(record) {
+	return s.CommitContext(context.Background(), record)
+}
+
+// CommitContext honors cancellation until the anchor rename. After that
+// boundary current must be reconciled even if the client has gone away.
+func (s *Store) CommitContext(ctx context.Context, record Record) (string, error) {
+	if ctx == nil || s == nil || !validRecord(record) {
 		return "", ErrState
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.lockFile == nil {
 		return "", ErrState
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	encoded, err := json.Marshal(record)
 	if err != nil || len(encoded) > MaxGenerationBytes {
@@ -266,7 +284,9 @@ func (s *Store) Commit(record Record) (string, error) {
 				return "", err
 			}
 			var old Record
-			if json.Unmarshal(oldBytes, &old) != nil ||
+			err = json.Unmarshal(oldBytes, &old)
+			defer clear(old.KeyPEM)
+			if err != nil ||
 				old.Serial != record.Serial ||
 				old.TBSDigest != record.TBSDigest ||
 				old.PolicyDigest != record.PolicyDigest ||
@@ -278,6 +298,10 @@ func (s *Store) Commit(record Record) (string, error) {
 			clear(oldBytes)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	created := false
 	versionName := s.versionName(digest)
 	if prior, err := readRegularAt(s.versions, versionName, MaxGenerationBytes); err == nil {
 		matches := bytes.Equal(prior, encoded)
@@ -285,10 +309,14 @@ func (s *Store) Commit(record Record) (string, error) {
 		if !matches {
 			return "", ErrState
 		}
-	} else if errors.Is(err, os.ErrNotExist) {
-		if err := writeAtomicAt(s.versions, versionName, encoded); err != nil {
+		if err := s.versions.Sync(); err != nil {
 			return "", err
 		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		if err := writeAtomicAtContext(ctx, s.versions, versionName, encoded); err != nil {
+			return "", err
+		}
+		created = true
 	} else {
 		return "", err
 	}
@@ -296,11 +324,17 @@ func (s *Store) Commit(record Record) (string, error) {
 	if err != nil || len(anchorBytes) > maxAnchorBytes {
 		return "", ErrState
 	}
-	if err := writeAtomicAt(s.anchorDir, s.anchorName, anchorBytes); err != nil {
+	if err := writeAtomicAtContext(ctx, s.anchorDir, s.anchorName, anchorBytes); err != nil {
+		if created && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			s.discardVersion(versionName)
+		}
 		return "", err
 	}
 	if err := writeAtomicAt(s.stateDir, "current", []byte(digest)); err != nil {
 		return "", err
+	}
+	if exists {
+		s.prunePrevious(previous.Digest, makeAnchor(record, digest))
 	}
 	return digest, nil
 }
@@ -362,6 +396,12 @@ func (s *Store) Recover() (Record, string, bool, error) {
 		return Record{}, "", false, ErrState
 	}
 	var record Record
+	recovered := false
+	defer func() {
+		if !recovered {
+			clear(record.KeyPEM)
+		}
+	}()
 	if json.Unmarshal(data, &record) != nil || !validRecord(record) ||
 		makeAnchor(record, value.Digest) != value {
 		return Record{}, "", false, ErrState
@@ -375,6 +415,10 @@ func (s *Store) Recover() (Record, string, bool, error) {
 			return Record{}, "", false, err
 		}
 	}
+	if !s.swept {
+		s.sweep(value)
+	}
+	recovered = true
 	return record, value.Digest, true, nil
 }
 
@@ -408,6 +452,10 @@ func ownedFile(info os.FileInfo) bool {
 }
 
 func writeAtomicAt(directory *os.File, name string, data []byte) error {
+	return writeAtomicAtContext(context.Background(), directory, name, data)
+}
+
+func writeAtomicAtContext(ctx context.Context, directory *os.File, name string, data []byte) error {
 	if directory == nil || !pathguard.SafeName(name) {
 		return ErrState
 	}
@@ -444,6 +492,9 @@ func writeAtomicAt(directory *os.File, name string, data []byte) error {
 		return err
 	}
 	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := syscall.Renameat(int(directory.Fd()), temporary,

@@ -155,7 +155,13 @@ as a new trust domain. The documented backup procedure restores both files
 and a separately retained high-water digest; restoration of all domains to an
 older coherent state remains a disclosed deployment risk.
 
-Installation is serialized. Under an owner-only state directory the server
+Installation and periodic CRL checks share a cancellable lock.
+The server checks the IPC deadline after acquiring it and before committing
+the anchor. Expiry before the anchor rename cancels admission. Once the
+rename succeeds, publication or reconciliation continues regardless of
+client cancellation. Socket timeouts do not determine the durable result.
+
+Under an owner-only state directory the server
 writes candidate files with 0600, fsyncs files and directory, and renames the
 complete candidate to a content-addressed generation. An independent
 credential anchor in a separate owner-only file and backup domain records a
@@ -168,10 +174,15 @@ then atomically replaces `current`, fsyncs the parent, swaps the immutable
 in-memory TLS configuration and acknowledges. On restart an anchor ahead of
 `current` causes recovery of the exact complete generation by digest; a
 missing candidate blocks HTTPS. A `current` behind its anchor is never served.
+Only after durable publication may the store retire the prior version.
+Recovery checks older content-addressed records against the active anchor
+before removing them. Cleanup failures are logged separately and do not
+reverse an acknowledged commit.
 The last operation ID and request digest are retained in the anchor until
 superseded. While healthy, an exact retry returns the active result. A changed
 payload with the same ID or an older emission returns `rejected`; a certain
-pre-commit refusal leaves the anchored generation and HTTP-01 available.
+pre-commit refusal preserves the anchored generation and HTTP-01. The
+generation remains eligible for TLS only while current trust permits it.
 `rejected` also covers unverified credentials and does not, by itself, prove
 that an earlier attempt with the same ID made no durable commit. Disk or
 activation uncertainty and listener unavailability return `unavailable`.
@@ -226,7 +237,7 @@ address. A DNS name or IPv4 address can carry an optional numeric port from
 1 to 65535; an IPv6 literal must be bracketed and can carry such a port.
 Unbracketed IPv6, bracketed DNS and ambiguous ports are rejected. IP literals
 are compared as parsed addresses, so equivalent IPv6 spellings
-match. Certificate validity, the pinned policy expiry and the
+match. Certificate validity, CRL `NextUpdate`, pinned policy expiry and the
 selected landmark's active interval are checked from locally retained
 pinned-channel listing metadata and authenticated subtree evidence at
 selection time. No outbound fetch is made in a TLS handshake.
@@ -234,11 +245,19 @@ Installation refuses a serving cutoff beyond the leaf's `notAfter` or a
 relative path whose authenticated landmark expires before that time.
 The CLI's relative watcher fetches current public trust evidence while a
 relative upgrade is pending and reports a failed attempt; after attachment
-it checks server status without continuous network refresh. The server repeats public
-proof/CRL verification on each installation and process restart. A running
-server continues to serve an already verified generation during an outage
-only until locally known certificate, policy or landmark expiry. On restart,
-if a required fetch or verification fails, HTTPS stays closed and HTTP-01
+it checks server status without continuous network refresh.
+
+The server verifies public proof and CRL evidence on installation and restart.
+Optional `--crl-refresh-interval` checks only the pinned CRL and defaults
+to zero (off). The server rechecks the active signed issuance independently
+of candidate acceptance. Both representations share the CRL cutoff. A CRL
+change cannot extend the certificate, policy or landmark lifetime. During
+updates, TLS selection also checks the durable CRL number, digest and
+policy binding. A superseded configuration cannot authorize a delayed
+ClientHello. If an advance is durable but verification cannot finish,
+new handshakes and successful installation retries are blocked until live
+reverification or replacement. An outage without an advance leaves the
+previous cutoff in force. On restart, if a required fetch or verification fails, HTTPS stays closed and HTTP-01
 remains available. A standalone generation needs the current CA CRL;
 a relative generation also needs the CA/mirror subtree and landmark data.
 Each recovery attempt has a bounded deadline; supervised attempts continue

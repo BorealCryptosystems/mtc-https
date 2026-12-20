@@ -364,7 +364,7 @@ func TestNewServerRejectsNonASCIIConfiguredDomainBeforeCertificate(t *testing.T)
 	for _, domain := range []string{"Kdemo.example.test", "demo.example.test\x01"} {
 		_, err := newServer(domain, mtctls.Certificate{}, nil, 0,
 			certificate.Trust{Purpose: x509.ExtKeyUsageServerAuth},
-			time.Now().Add(time.Hour), time.Time{}, []byte("page"), nil)
+			time.Now().Add(time.Hour), time.Time{}, []byte("page"), nil, func() bool { return true })
 		if err == nil || err.Error() != "invalid MTC demo server configuration" {
 			t.Fatalf("configured domain %q returned %v", domain, err)
 		}

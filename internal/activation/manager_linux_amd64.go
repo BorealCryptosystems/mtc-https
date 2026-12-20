@@ -14,9 +14,10 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/BorealCryptosystems/bigfoot-ca/certificates/mtc/truststate"
 	"github.com/BorealCryptosystems/mtc-https/internal/control"
 	"github.com/BorealCryptosystems/mtc-https/internal/credential"
 	"github.com/BorealCryptosystems/mtc-https/internal/demohttps"
@@ -41,7 +42,9 @@ type Manager struct {
 	Page        []byte
 	OnMetric    func(demohttps.HandshakeMetric)
 
-	mu          sync.Mutex
+	mu          contextMutex
+	current     atomic.Pointer[truststate.CRLHighWater]
+	checking    atomic.Bool
 	server      *demohttps.Server
 	listener    net.Listener
 	record      *generation.Record
@@ -100,8 +103,10 @@ func (m *Manager) Restore(ctx context.Context) error {
 	if m == nil || m.Store == nil || ctx == nil {
 		return ErrActivation
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if !m.mu.lock(ctx) {
+		return ctx.Err()
+	}
+	defer m.mu.unlock()
 	if m.server != nil || m.record != nil {
 		if m.state == activationReady {
 			return nil
@@ -109,6 +114,11 @@ func (m *Manager) Restore(ctx context.Context) error {
 		return ErrActivation
 	}
 	record, digest, exists, err := m.Store.Recover()
+	defer func() {
+		if m.record != &record {
+			clear(record.KeyPEM)
+		}
+	}()
 	if err != nil {
 		m.state = activationUnavailable
 		m.clearRecovery()
@@ -148,7 +158,7 @@ func (m *Manager) Restore(ctx context.Context) error {
 		return err
 	}
 	now := time.Now()
-	if !standaloneWindowValid(now, validated) ||
+	if ctx.Err() != nil || !m.matches(validated.Water) || !standaloneWindowValid(now, validated) ||
 		(validated.Relative != nil &&
 			!now.Before(validated.LandmarkExpires)) {
 		if listener != nil {
@@ -162,6 +172,7 @@ func (m *Manager) Restore(ctx context.Context) error {
 	m.activatedAt = time.Now().UTC().Format(time.RFC3339)
 	m.state = activationReady
 	m.clearRecovery()
+	m.current.Store(validated.Water)
 	m.start(prepared, listener)
 	return nil
 }
@@ -169,11 +180,13 @@ func (m *Manager) Restore(ctx context.Context) error {
 func (m *Manager) InstallStandalone(ctx context.Context,
 	request control.Request,
 ) (control.Response, error) {
-	if m == nil || ctx == nil || ctx.Err() != nil || m.Store == nil {
+	if m == nil || ctx == nil || m.Store == nil {
 		return control.Response{}, ErrActivation
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if !m.mu.lock(ctx) {
+		return control.Response{}, control.ErrUnavailable
+	}
+	defer m.mu.unlock()
 	if m.state != activationReady && m.state != activationReplaceable {
 		return control.Response{}, control.ErrUnavailable
 	}
@@ -193,17 +206,25 @@ func (m *Manager) InstallStandalone(ctx context.Context,
 	if err != nil {
 		return control.Response{}, ErrActivation
 	}
-	defer clear(key)
+	defer func() { clear(key) }()
 	standalone, err := decode(request.Standalone, control.MaxBundle)
 	if err != nil {
 		return control.Response{}, ErrActivation
 	}
-	verified, err := m.Verifier.Standalone(ctx, key, standalone,
-		credential.Assertions{
-			PolicyDigest: request.PolicyDigest,
-			Serial:       request.ExpectedSerial,
-			TBSDigest:    request.ExpectedTBSDigest,
-		})
+	var verified credential.Validated
+	err = m.withEvidence(func(v credential.Verifier) error {
+		var verifyErr error
+		verified, verifyErr = v.Standalone(ctx, key, standalone,
+			credential.Assertions{
+				PolicyDigest: request.PolicyDigest,
+				Serial:       request.ExpectedSerial,
+				TBSDigest:    request.ExpectedTBSDigest,
+			})
+		return verifyErr
+	})
+	if ctx.Err() != nil {
+		return control.Response{}, control.ErrUnavailable
+	}
 	if err != nil {
 		if anchoredRetry {
 			return control.Response{}, control.ErrUnavailable
@@ -227,29 +248,13 @@ func (m *Manager) InstallStandalone(ctx context.Context,
 		Serial: verified.Serial, TBSDigest: verified.TBSDigest,
 		PolicyDigest: verified.PolicyDigest,
 		OperationID:  request.OperationID, RequestDigest: requestDigest,
-		KeyPEM:        append([]byte(nil), key...),
+		KeyPEM:        key,
 		StandalonePEM: append([]byte(nil), standalone...),
 	}
-	digest, err := m.Store.Commit(record)
-	if err != nil {
-		m.reconcile(ctx)
-		if errors.Is(err, generation.ErrRollback) {
-			return control.Response{}, err
-		}
-		return control.Response{}, control.ErrUnavailable
+	if err := m.commit(ctx, record, verified, prepared); err != nil {
+		return control.Response{}, err
 	}
-	if err := m.activate(verified, prepared); err != nil {
-		m.state = activationUnavailable
-		m.closeHTTPS()
-		m.reportFailure(err)
-		return control.Response{}, control.ErrUnavailable
-	}
-	m.record = &record
-	m.validated = verified
-	m.digest = digest
-	m.activatedAt = time.Now().UTC().Format(time.RFC3339)
-	m.state = activationReady
-	m.clearRecovery()
+	key = nil // The committed record now owns the decoded key.
 	if listener != nil {
 		m.start(prepared, listener)
 	}
@@ -259,11 +264,13 @@ func (m *Manager) InstallStandalone(ctx context.Context,
 func (m *Manager) AttachRelative(ctx context.Context,
 	request control.Request,
 ) (control.Response, error) {
-	if m == nil || ctx == nil || ctx.Err() != nil || m.Store == nil {
+	if m == nil || ctx == nil || m.Store == nil {
 		return control.Response{}, ErrActivation
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if !m.mu.lock(ctx) {
+		return control.Response{}, control.ErrUnavailable
+	}
+	defer m.mu.unlock()
 	if m.state != activationReady || m.record == nil || m.server == nil {
 		return control.Response{}, control.ErrUnavailable
 	}
@@ -284,17 +291,26 @@ func (m *Manager) AttachRelative(ctx context.Context,
 	if err != nil {
 		return control.Response{}, ErrActivation
 	}
-	verified, err := m.Verifier.Relative(ctx, m.validated, m.record.KeyPEM,
-		relative, credential.Assertions{
-			PolicyDigest: m.record.PolicyDigest,
-			Serial:       request.ExpectedSerial,
-			TBSDigest:    request.ExpectedTBSDigest,
-			LandmarkID:   request.ExpectedLandmarkID,
-		})
+	var verified credential.Validated
+	err = m.withEvidence(func(v credential.Verifier) error {
+		var verifyErr error
+		verified, verifyErr = v.Relative(ctx, m.validated, m.record.KeyPEM,
+			relative, credential.Assertions{
+				PolicyDigest: m.record.PolicyDigest,
+				Serial:       request.ExpectedSerial,
+				TBSDigest:    request.ExpectedTBSDigest,
+				LandmarkID:   request.ExpectedLandmarkID,
+			})
+		return verifyErr
+	})
+	if ctx.Err() != nil {
+		return control.Response{}, control.ErrUnavailable
+	}
 	if err != nil {
 		return control.Response{}, err
 	}
-	if _, _, err := m.prepare(verified); err != nil {
+	prepared, _, err := m.prepare(verified)
+	if err != nil {
 		return control.Response{}, control.ErrUnavailable
 	}
 	record := *m.record
@@ -303,39 +319,61 @@ func (m *Manager) AttachRelative(ctx context.Context,
 	record.LandmarkID = verified.LandmarkID
 	record.OperationID = request.OperationID
 	record.RequestDigest = requestDigest
-	digest, err := m.Store.Commit(record)
+	if err := m.commit(ctx, record, verified, prepared); err != nil {
+		return control.Response{}, err
+	}
+	return m.status(), nil
+}
+
+// The manager lock spans verification, durable publication and activation.
+// A context error from CommitContext is only possible before anchor rename.
+func (m *Manager) commit(ctx context.Context, record generation.Record,
+	verified credential.Validated, prepared *demohttps.Server,
+) error {
+	if ctx.Err() != nil || !m.matches(verified.Water) {
+		return control.ErrUnavailable
+	}
+	digest, err := m.Store.CommitContext(ctx, record)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return control.ErrUnavailable
+		}
 		m.reconcile(ctx)
 		if errors.Is(err, generation.ErrRollback) {
-			return control.Response{}, err
+			return err
 		}
-		return control.Response{}, control.ErrUnavailable
+		return control.ErrUnavailable
 	}
-	if err := m.server.ReplaceBoth(verified.Standalone,
-		*verified.Relative, verified.LandmarkNumber, verified.Trust,
-		verified.ValidUntil, verified.LandmarkExpires); err != nil {
+	if err := m.activate(verified, prepared); err != nil {
 		m.state = activationUnavailable
 		m.closeHTTPS()
 		m.reportFailure(err)
-		return control.Response{}, control.ErrUnavailable
+		return control.ErrUnavailable
+	}
+	if record.Stage == generation.Standalone && m.record != nil {
+		clear(m.record.KeyPEM)
 	}
 	m.record = &record
 	m.validated = verified
 	m.digest = digest
 	m.activatedAt = time.Now().UTC().Format(time.RFC3339)
-	return m.status(), nil
+	m.state = activationReady
+	m.clearRecovery()
+	return nil
 }
 
 func (m *Manager) Status(ctx context.Context) (control.Response, error) {
-	if m == nil || m.Store == nil || ctx == nil || ctx.Err() != nil {
+	if m == nil || m.Store == nil || ctx == nil {
 		return control.Response{}, ErrActivation
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if !m.mu.lock(ctx) {
+		return control.Response{}, control.ErrUnavailable
+	}
+	defer m.mu.unlock()
 	if m.state != activationReady {
 		return control.Response{Code: "unavailable"}, nil
 	}
-	if m.record != nil && !standaloneWindowValid(time.Now(), m.validated) {
+	if m.record != nil && (m.current.Load() == nil || !standaloneWindowValid(time.Now(), m.validated)) {
 		return control.Response{Code: "unavailable"}, nil
 	}
 	return m.status(), nil
@@ -360,7 +398,7 @@ func (m *Manager) retry(id, requestDigest string) (control.Response, bool, error
 		return control.Response{}, true, ErrActivation
 	}
 	now := time.Now()
-	if m.state != activationReady || m.server == nil ||
+	if m.state != activationReady || m.server == nil || m.current.Load() == nil ||
 		!standaloneWindowValid(now, m.validated) ||
 		(m.record.Stage == generation.Relative &&
 			!now.Before(m.validated.LandmarkExpires)) {
@@ -384,17 +422,19 @@ func (m *Manager) prepare(verified credential.Validated) (
 	if m.HTTPSListen == "" {
 		return nil, nil, ErrActivation
 	}
+	water := verified.Water
+	admit := func() bool { return m.permits(water) }
 	var server *demohttps.Server
 	var err error
 	if verified.Relative == nil {
 		server, err = demohttps.NewStandalone(m.Verifier.Domain,
 			verified.Standalone, verified.Trust, verified.ValidUntil,
-			m.Page, m.OnMetric)
+			m.Page, m.OnMetric, admit)
 	} else {
 		server, err = demohttps.NewBoth(m.Verifier.Domain,
 			verified.Standalone, *verified.Relative, verified.LandmarkNumber,
 			verified.Trust, verified.ValidUntil, verified.LandmarkExpires,
-			m.Page, m.OnMetric)
+			m.Page, m.OnMetric, admit)
 	}
 	if err != nil || m.server != nil {
 		return server, nil, err
@@ -412,19 +452,16 @@ func (m *Manager) activate(verified credential.Validated,
 			!now.Before(verified.LandmarkExpires)) {
 		return ErrActivation
 	}
-	if m.server == nil {
-		if prepared == nil {
-			return ErrActivation
+	if prepared == nil || !m.matches(verified.Water) {
+		return ErrActivation
+	}
+	if m.server != nil {
+		if err := m.server.Replace(prepared); err != nil {
+			return err
 		}
-		return nil
 	}
-	if verified.Relative == nil {
-		return m.server.ReplaceStandalone(verified.Standalone,
-			verified.Trust, verified.ValidUntil)
-	}
-	return m.server.ReplaceBoth(verified.Standalone, *verified.Relative,
-		verified.LandmarkNumber, verified.Trust,
-		verified.ValidUntil, verified.LandmarkExpires)
+	m.current.Store(verified.Water)
+	return nil
 }
 
 func standaloneWindowValid(now time.Time, verified credential.Validated) bool {
@@ -438,16 +475,18 @@ func (m *Manager) start(prepared *demohttps.Server, listener net.Listener) {
 	go func() {
 		if err := prepared.Serve(listener); err != nil &&
 			!errors.Is(err, http.ErrServerClosed) {
-			m.mu.Lock()
+			m.mu.lock(context.Background())
+			m.current.Store(nil)
 			m.state = activationUnavailable
 			m.reportFailure(err)
-			m.mu.Unlock()
+			m.mu.unlock()
 		}
 	}()
 }
 
 func (m *Manager) reconcile(_ context.Context) {
-	_, digest, exists, err := m.Store.Recover()
+	stored, digest, exists, err := m.Store.Recover()
+	clear(stored.KeyPEM)
 	if err == nil && (!exists && m.record == nil ||
 		exists && m.record != nil && digest == m.digest ||
 		exists && m.state == activationReplaceable &&
@@ -467,6 +506,7 @@ func (m *Manager) clearRecovery() {
 }
 
 func (m *Manager) closeHTTPS() {
+	m.current.Store(nil)
 	if m.server == nil {
 		return
 	}
@@ -482,8 +522,12 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	if m == nil || ctx == nil {
 		return ErrActivation
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if !m.mu.lock(ctx) {
+		return ctx.Err()
+	}
+	defer m.mu.unlock()
+	m.current.Store(nil)
+	m.state = activationUnavailable
 	if m.server == nil {
 		return nil
 	}
