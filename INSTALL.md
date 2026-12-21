@@ -163,8 +163,9 @@ file (1–1,048,576 bytes) in memory until restart. For independent content
 updates, replace that argument once with `--site-dir=/srv/mtc-site`.
 Use Linux 5.8 or newer with openat and statx mount IDs available.
 The service refuses this mode if mount identity cannot be verified.
-Keep systemd hardening, including RestrictSUIDSGID where configured. Keep the root on a trusted local
-filesystem separate from all credential, socket and trust directories.
+Keep systemd hardening, including RestrictSUIDSGID where configured.
+Use a trusted local filesystem. Keep the root separate from credentials,
+sockets and trust directories.
 
 ```sh
 sudo install -d -o root -g root -m 0755 /srv/mtc-site /srv/mtc-site/assets

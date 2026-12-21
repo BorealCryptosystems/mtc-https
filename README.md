@@ -78,7 +78,6 @@ experiment uses these revisions of the IETF Internet-Drafts.
 - [Threat model](THREAT_MODEL.md) describes trust boundaries and known risks.
 - [Installation and operation](INSTALL.md) covers the development build,
   subscriber configuration, optional router and connection traces.
-
 - [Release notes](CHANGELOG.md), [contributing](CONTRIBUTING.md) and
   [private security reports](SECURITY.md).
 
