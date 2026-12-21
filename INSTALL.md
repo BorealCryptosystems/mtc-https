@@ -9,6 +9,11 @@ listener, follow the subscriber instructions below. If several services
 share one address, also read the [SNI router section](#sharing-tcp-443-with-acme-and-distribution-services)
 before choosing listener addresses.
 
+## Distribution packages
+
+For DEB and RPM installation use the [package guide](packaging/linux/README.md)
+or /usr/share/doc/mtc-https/README.md on an installed host.
+
 ## Binary installation
 
 For a published Linux/amd64 release, obtain the binary, its corresponding

@@ -1,4 +1,4 @@
-# MTC subscriber server and ACME client threat model — revision 12
+# MTC subscriber server and ACME client threat model — revision 13
 
 Status: experimental implementation, 21 December 2026. Applies to both independently
 distributed Linux/amd64 components described in `INTERFACE_CONTRACT.md`.
@@ -142,3 +142,24 @@ retention/access; measured load limits and public
 availability targets; approval of network exposure. These do not prevent
 writing or locally testing the proposed components. No residual risk is
 accepted by this document.
+
+## Distribution packages and local activation
+
+The build operator transfers the verified static executable, documentation
+and recipes to a private staging directory. The signer authenticates the
+inventory and both final archives. An administrator verifies them before
+letting the package manager execute privileged scripts. The signing host,
+its administrator, the target OS and root-controlled system paths must be
+trusted. Local service processes and uploaded site content are untrusted.
+
+| STRIDE scenario | Likelihood / impact | Control and verification |
+| --- | --- | --- |
+| Spoofed publisher, altered build or repudiated archive | possible / critical | Compare independently pinned input hashes, inspect ELF and both extracted payloads, check origin and RPM signatures plus the exact two-file signed manifest against the approved fingerprint. Reject missing, extra or changed files. |
+| Privilege gain via account collision or substituted state path | possible / critical | Dedicated locked account, root-owned identity record and parent, refuse mismatched identities, links and unsafe directory modes. Exercise collision and substitution on install. |
+| Disclosure through public defaults or a writable web root | possible / high | Ship only public example content, no keys or trust defaults. Test modes, empty identity and loopback listeners. Activation requires operator bootstrap. |
+| Service loss, credential deletion or rollback during package changes | possible / high | Preserve local configuration, identity and state. Check reinstall and removal in isolation. Operators coordinate restarts and keep protected backups of both stores and anchors. |
+
+Package signatures alone do not prevent installation of an older authentic
+release. Verify the intended version separately. A compromised build or
+signing host can defeat these checks. Testing packages does not approve
+deployment or establish compatibility with every kernel or distribution.

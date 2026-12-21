@@ -1,0 +1,58 @@
+#!/bin/sh
+set -eu
+umask 077
+name=mtc-https
+base=/var/lib/mtc-https
+record=$base/identity
+
+refuse() {
+    echo "mtc-https: refusing unsafe account or state at $1" >&2
+    exit 1
+}
+
+check_dir() {
+    [ -d "$1" ] && [ ! -L "$1" ] &&
+        [ "$(stat -c '%u:%g:%a' "$1")" = "$2" ] || refuse "$1"
+}
+
+shell=/usr/sbin/nologin
+if [ ! -x "$shell" ]; then
+    shell=/sbin/nologin
+fi
+[ -x "$shell" ] || refuse "$shell"
+if [ ! -e "$base" ] && [ ! -L "$base" ]; then
+    for db in passwd group; do
+        getent "$db" "$name" >/dev/null && refuse "$name"
+        [ "$?" = 2 ] || refuse "$db"
+    done
+    mkdir -m 0711 "$base"
+    useradd --system --user-group --no-create-home --home-dir /nonexistent \
+        --shell "$shell" "$name"
+    printf '%s:%s\n' "$(id -u "$name")" "$(id -g "$name")" >"$record"
+fi
+
+check_dir "$base" 0:0:711
+[ -f "$record" ] && [ ! -L "$record" ] &&
+    [ "$(stat -c '%u:%g:%a' "$record")" = 0:0:600 ] || refuse "$record"
+uid=$(id -u "$name")
+gid=$(id -g "$name")
+[ "$uid" -gt 0 ] && [ "$gid" -gt 0 ] &&
+    [ "$(cat "$record")" = "$uid:$gid" ] || refuse "$record"
+entry=$(getent passwd "$name")
+case "$entry" in
+    "$name:x:$uid:$gid:"*:/nonexistent:/usr/sbin/nologin|"$name:x:$uid:$gid:"*:/nonexistent:/sbin/nologin) ;;
+    *) refuse "$name" ;;
+esac
+[ "$(getent group "$name" | cut -d: -f3)" = "$gid" ] || refuse "$name"
+case "$(getent shadow "$name" | cut -d: -f2)" in
+    '!'*|'*'*) ;;
+    *) refuse "$name" ;;
+esac
+for leaf in credentials credential-anchor trust trust-anchor; do
+    path=$base/$leaf
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        mkdir -m 0700 "$path"
+        chown "$uid:$gid" "$path"
+    fi
+    check_dir "$path" "$uid:$gid:700"
+done
