@@ -1,4 +1,4 @@
-# MTC subscriber server and ACME client threat model — revision 11
+# MTC subscriber server and ACME client threat model — revision 12
 
 Status: experimental implementation, 21 December 2026. Applies to both independently
 distributed Linux/amd64 components described in `INTERFACE_CONTRACT.md`.
@@ -70,7 +70,11 @@ Each service must authenticate its own TLS identity and check HTTP authority.
 
 A trusted operator publishes arbitrary public assets under a separate web
 root. The subscriber opens that directory once and resolves request paths
-beneath its descriptor. A publisher controls the material visitors receive,
+relative to one verified directory descriptor at a time. Each child must
+be on the root mount and belong to root or the service UID without group or
+other write access. Symlinks and parent traversal are forbidden. The trusted
+publisher must not move an opened public subtree into private storage and
+repopulate it while requests run. A publisher controls the material visitors receive,
 including any active content allowed by the browser policy. Keep private
 state outside this tree. A compromised service UID remains a separate risk.
 Publish by atomic file replacement. Separate requests can span versions.
@@ -105,7 +109,7 @@ mirror and browser behavior requires separate integration tests.
 | S20 Denial of service / repudiation | An IPC caller waits past its deadline and changes a generation after a timeout. M×H. | Cancel queued work and check expiry before durable writes. Reconcile transactions already started. A client timeout leaves the outcome unknown. | T20 Cancelled waiters and precommit refusal, interrupted pointer repair and exact retry. |
 | S21 Spoofing, tampering, elevation | Forged SNI, ECH, mismatched Host or a substituted loopback service redirects authority, H×H. | Fixed distinct routes, no fallback or replay, backend certificate and authority checks, protected ports. | T21 four-route TLS byte preservation, unknown SNI, backend failure and wrong Host tests. Inner ECH and other backends' HTTP enforcement require separate qualification. |
 | S22 Denial, repudiation, disclosure | A slow peer monopolizes shared slots or obscures attribution, H×H. | Shared 1–256 sessions, bounded hello, dial and lifetime. No client-IP authorization or per-connection router log. | T22 router inspection, shutdown and connection-bound tests. No service isolation or public load guarantee. |
-| S23 Tampering, disclosure, denial | Traversal, substituted links, special files, unexpected types or resource exhaustion expose private bytes or disrupt requests, M×H. | Dedicated root, descriptor-relative resolution without mounts or links, regular single-link files, no directory listings or hidden components, no sniffing, same-origin resources, bounded streaming and deadlines. | T23 MIME, GET/HEAD, range, substitution, malformed paths, publication during TLS service and replacement between open and stat. One confined retry on an unlinked file rechecks all invariants. Local filesystem latency and publisher integrity remain deployment assumptions. |
+| S23 Tampering, disclosure, denial | Traversal, substituted links, special files, unexpected types or resource exhaustion expose private bytes or disrupt requests, M×H. | Dedicated root, descriptor-relative resolution without mounts or links, regular single-link files, no directory listings or hidden components, no sniffing, same-origin resources, bounded streaming and deadlines. | T23 protected ancestors and mount identity, systemd confinement, MIME, GET/HEAD, range, substitution, malformed paths, publication during TLS service and replacement between open and stat. One confined retry on an unlinked file rechecks all invariants. Local filesystem latency and publisher integrity remain deployment assumptions. |
 
 Controls are owned by the receiving trust boundary. HTTPS transport alone
 does not authenticate log contents. A valid client certificate or possession

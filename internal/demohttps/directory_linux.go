@@ -25,7 +25,7 @@ import (
 const sitePolicy = pagePolicy + "; style-src 'self'; img-src 'self'; font-src 'self'; media-src 'self'; form-action 'none'; frame-ancestors 'none'"
 
 // OpenDirectory pins one protected public root. Call closeSite after shutdown.
-// Linux 5.6+ enforces confinement during lookup, including concurrent renames.
+// Each component must remain on the pinned root mount (Linux 5.8+).
 func OpenDirectory(root string) (*Site, func(), error) {
 	dir, err := pathguard.OpenProtectedDirectory(root)
 	if err != nil {
@@ -37,37 +37,93 @@ func OpenDirectory(root string) (*Site, func(), error) {
 		closeSite()
 		return nil, nil, errors.New("document root must not be group or world writable")
 	}
-	// Probe kernel support even for an empty site. Never downgrade resolution.
-	fd, err := openBeneath(dir, ".", unix.O_DIRECTORY)
-	if err != nil {
+	if _, err := checkedMount(dir); err != nil {
 		closeSite()
-		return nil, nil, errors.New("document root requires confined openat2")
+		return nil, nil, errors.New("document root requires statx mount identification")
 	}
-	unix.Close(fd)
 	site := &Site{serve: func(w http.ResponseWriter, r *http.Request) {
 		serveFile(dir, w, r)
 	}}
 	return site, closeSite, nil
 }
 
-func openBeneath(dir *os.File, name string, flags int) (int, error) {
-	// Hold an OS file reference even if graceful shutdown times out.
-	raw, err := dir.SyscallConn()
+// checkedMount examines the open descriptor. Device numbers alone do not
+// distinguish bind mounts. Failure to obtain the mount ID denies access.
+func checkedMount(file *os.File) (uint64, error) {
+	raw, err := file.SyscallConn()
 	if err != nil {
-		return -1, err
+		return 0, err
+	}
+	const required = unix.STATX_MNT_ID | unix.STATX_UID | unix.STATX_MODE
+	var stat unix.Statx_t
+	var statErr error
+	err = raw.Control(func(fd uintptr) {
+		statErr = unix.Statx(int(fd), "", unix.AT_EMPTY_PATH, required, &stat)
+	})
+	if err != nil || statErr != nil || stat.Mask&required != required ||
+		stat.Mode&0022 != 0 || (stat.Uid != 0 && stat.Uid != uint32(os.Getuid())) {
+		return 0, pathguard.ErrPath
+	}
+	return stat.Mnt_id, nil
+}
+
+// Open one component per call so O_NOFOLLOW covers every path segment.
+// Keep the parent pinned through openat, including during shutdown.
+func openComponent(parent *os.File, name string, directory bool) (*os.File, error) {
+	if !pathguard.SafeName(name) || strings.HasPrefix(name, ".") {
+		return nil, pathguard.ErrPath
+	}
+	flags := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK | unix.O_NOCTTY
+	if directory {
+		flags |= unix.O_DIRECTORY
+	}
+	raw, err := parent.SyscallConn()
+	if err != nil {
+		return nil, err
 	}
 	var fd int
 	var openErr error
 	err = raw.Control(func(root uintptr) {
-		fd, openErr = unix.Openat2(int(root), name, &unix.OpenHow{
-			Flags:   uint64(unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK | unix.O_NOCTTY | flags),
-			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
-		})
+		fd, openErr = unix.Openat(int(root), name, flags, 0)
 	})
 	if err != nil {
-		return -1, err
+		return nil, err
 	}
-	return fd, openErr
+	if openErr != nil {
+		return nil, openErr
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+func openBeneath(dir *os.File, name string) (*os.File, error) {
+	if len(name) >= unix.PathMax || !fs.ValidPath(name) {
+		return nil, pathguard.ErrPath
+	}
+	mount, err := checkedMount(dir)
+	if err != nil {
+		return nil, err
+	}
+	parent := dir
+	for {
+		component, rest, nested := strings.Cut(name, "/")
+		child, err := openComponent(parent, component, nested)
+		if parent != dir {
+			parent.Close()
+		}
+		if err != nil {
+			return nil, err
+		}
+		id, err := checkedMount(child)
+		if err != nil || id != mount {
+			child.Close()
+			return nil, pathguard.ErrPath
+		}
+		if !nested {
+			return child, nil
+		}
+		parent = child
+		name = rest
+	}
 }
 
 // URL.Path is already decoded. Never clean a traversal into a valid path
@@ -94,20 +150,19 @@ func serveFile(dir *os.File, w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	fd, err := openBeneath(dir, name, 0)
+	file, err := openBeneath(dir, name)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	serveOpened(dir, os.NewFile(uintptr(fd), name), w, r)
+	serveOpened(dir, file, name, w, r)
 }
 
 // serveOpened owns file. A publication can unlink the old inode between
-// openat2 and stat. Retry that lookup once, under the same confinement, and
+// open and stat. Retry that lookup once, under the same confinement, and
 // validate the replacement from scratch. Never accept multiple hard links.
-func serveOpened(dir, file *os.File, w http.ResponseWriter, r *http.Request) {
+func serveOpened(dir, file *os.File, name string, w http.ResponseWriter, r *http.Request) {
 	defer file.Close()
-	name := file.Name()
 	for attempt := 0; ; attempt++ {
 		info, err := file.Stat()
 		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 {
@@ -127,12 +182,11 @@ func serveOpened(dir, file *os.File, w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		fd, err := openBeneath(dir, name, 0)
+		file, err = openBeneath(dir, name)
 		if err != nil {
 			http.NotFound(w, r)
 			return
 		}
-		file = os.NewFile(uintptr(fd), name)
 		defer file.Close()
 	}
 }

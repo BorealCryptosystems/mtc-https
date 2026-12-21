@@ -102,6 +102,10 @@ func TestDocumentRoot(t *testing.T) {
 		"/assets%2findex.html", "//index.html", "/%00", "/a%5cb", "/link/a.svg", "/outside", "/hard", "/pipe"} {
 		request("GET", "example.test"+url, "", 404)
 	}
+	if err := os.Chmod(assetDir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", "example.test/assets/a.svg", "", 404)
 	write(".next", "updated")
 	if err := os.Rename(filepath.Join(root, ".next"), filepath.Join(root, "index.html")); err != nil {
 		t.Fatal(err)
@@ -125,11 +129,10 @@ func TestReplaceBetweenOpenAndStat(t *testing.T) {
 			if err := os.WriteFile(target, []byte("old"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			fd, err := openBeneath(dir, name, 0)
+			opened, err := openBeneath(dir, name)
 			if err != nil {
 				t.Fatal(err)
 			}
-			opened := os.NewFile(uintptr(fd), name)
 			defer func() {
 				if opened != nil {
 					opened.Close()
@@ -159,7 +162,7 @@ func TestReplaceBetweenOpenAndStat(t *testing.T) {
 				}
 			}
 			response := httptest.NewRecorder()
-			serveOpened(dir, opened, response, httptest.NewRequest("GET", "https://example.test/", nil))
+			serveOpened(dir, opened, name, response, httptest.NewRequest("GET", "https://example.test/", nil))
 			opened = nil
 			if variant == "publish" {
 				if response.Code != http.StatusOK || response.Body.String() != "updated" {
@@ -169,5 +172,35 @@ func TestReplaceBetweenOpenAndStat(t *testing.T) {
 				t.Fatal("unsafe or missing replacement served")
 			}
 		})
+	}
+}
+
+func TestRejectNestedMount(t *testing.T) {
+	// /proc is normally a separate existing mount. Do not require mount privileges.
+	root, err := os.Open("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	proc, err := os.Open("/proc")
+	if err != nil {
+		t.Skip("procfs unavailable")
+	}
+	defer proc.Close()
+	rootID, err := checkedMount(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	procID, err := checkedMount(proc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rootID == procID {
+		t.Skip("no separate procfs mount")
+	}
+	file, err := openBeneath(root, "proc/version")
+	if err == nil {
+		file.Close()
+		t.Fatal("crossed a nested mount")
 	}
 }

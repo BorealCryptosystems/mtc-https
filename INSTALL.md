@@ -161,8 +161,9 @@ overhead. Measure the intended workload before promising a service level.
 Choose exactly one option. The template's `--page-file` keeps one HTML
 file (1–1,048,576 bytes) in memory until restart. For independent content
 updates, replace that argument once with `--site-dir=/srv/mtc-site`.
-Use Linux 5.6 or newer with openat2 enabled. The service refuses this mode
-if confined lookup is unavailable. Keep the root on a trusted local
+Use Linux 5.8 or newer with openat and statx mount IDs available.
+The service refuses this mode if mount identity cannot be verified.
+Keep systemd hardening, including RestrictSUIDSGID where configured. Keep the root on a trusted local
 filesystem separate from all credential, socket and trust directories.
 
 ```sh
@@ -180,7 +181,8 @@ ownership and no group/other write access. Files must be readable by the
 service. Publish new versioned assets first and HTML last. Keep older
 assets until previous pages no longer need them. Roll back by atomically
 renaming a staged previous version over the same filename. Never edit a
-live file in place. The server pins the root directory itself, so replacing
+live file in place or repurpose an active subdirectory for private data.
+Directory descriptors can outlive a rename during a request. The server pins the root directory itself, so replacing
 that directory requires a restart. Replacing files inside it takes effect
 on the next request without a reload, rebuild or release. If an open
 file loses its last link before inspection, the server retries once with
