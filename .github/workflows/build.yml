@@ -37,7 +37,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: BorealCryptosystems/bigfoot-ca
-          ref: e6e1a3e6870c484dfe8c4fa56391e8111d297be2
+          ref: 75ec9b23455688fffd433292f70b2d0675afe067
           path: bigfoot-ca
           persist-credentials: false
       - name: Install Go

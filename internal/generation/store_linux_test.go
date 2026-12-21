@@ -184,6 +184,9 @@ func TestGenerationRejectsTamperingAndSymlink(t *testing.T) {
 	if err := os.WriteFile(version, data, 0600); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.Commit(first); err == nil {
+		t.Fatal("idempotent commit acknowledged a corrupted file")
+	}
 	if _, _, _, err := store.Recover(); !errors.Is(err, ErrState) {
 		t.Fatalf("tampered generation accepted: %v", err)
 	}

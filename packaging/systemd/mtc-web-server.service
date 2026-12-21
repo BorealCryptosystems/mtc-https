@@ -13,7 +13,7 @@ StateDirectory=mtc-web-credential mtc-web-credential-anchor mtc-web-trust mtc-we
 StateDirectoryMode=0700
 ExecStart=/usr/local/bin/mtc-web-server \
   --domain=SUBSCRIBER-DOMAIN \
-  --http-listen=:80 --https-listen=:443 \
+  --http-listen=:80 --https-listen=:443 --max-https-connections=64 \
   --control-socket=/run/mtc-web-server/control.sock --control-timeout=10s \
   --page-file=/etc/mtc-web-server/page.html \
   --credential-state=/var/lib/mtc-web-credential \

@@ -2,9 +2,9 @@
 
 Status: experimental interface. This is a contract for two independently
 distributed Linux/amd64 programs. The server does not contain a CA, an ACME
-responder or a mirror. `mtc-demo.borealcryptosystems.com` is the intended
-public CA and reference site; an external subscriber uses its own DNS name and
-its own server. No public endpoint or security policy is activated by this
+responder or a mirror. The subscriber, ACME authority, distribution service
+and independent mirror have distinct DNS names and terminate TLS separately.
+No public endpoint or security policy is activated by this
 document.
 
 ## Normative basis and existing implementation
@@ -58,7 +58,7 @@ router never replays it. This mode neither serves nor forwards HTTP-01.
    CLI and server independently calls `leaf.VerifyHostname(requestedDomain)`
    after proof validation. Bigfoot supports an empty `Trust.DNSName`, but a
    generic public policy must be published. The operator also configures the public ACME
-   directory `https://mtc-demo.borealcryptosystems.com/acme/{provisioner}/directory`.
+   directory `https://acme.example.test/acme/{provisioner}/directory`.
    The provisioner is explicit configuration. ACME HTTPS identity is
    conventional; ACME reachability does not imply public C2SP reachability.
 2. The subscriber starts the web process on TCP 80 with no certificate. Its
@@ -106,33 +106,55 @@ The server alone creates a Unix stream socket at a configured absolute path
 under a 0700 runtime directory. The socket is 0600. The CLI runs as the same
 dedicated service UID. On each connection the server checks Linux `SO_PEERCRED`
 against that UID; a pathname or file mode alone is insufficient. There is no
-TCP control port and no HTTP administration route. Messages are one unsigned
-32-bit big-endian length followed by one UTF-8 JSON object; the reply has the
-same framing. Duplicate and unknown JSON fields, trailing data, unknown
-version, oversized frame or concurrent request beyond the configured bound
-are refused. A request has `version:1`, a random `operationID` (16 bytes in
-base64url), and exactly one operation:
+TCP control port and no HTTP administration route. Each direction carries one four-byte unsigned
+big-endian length (1–3,145,728 payload bytes) and one UTF-8 JSON object.
+The client must write the complete request, call `CloseWrite()` (Linux
+`shutdown(SHUT_WR)`) and only then read the framed reply. Keep the read
+half open. The server waits for EOF to reject trailing bytes. It handles
+at most eight connections at once. Excess clients, a failed peer check,
+invalid framing, trailing bytes or missing EOF can receive a close without
+a response. The initial deadline is five seconds including EOF, independent
+of `--control-timeout`. After decoding a valid request, a fresh control
+deadline covers operation admission and reply I/O.
 
-| Operation | Request | Success reply |
+Keys are case sensitive. Every request has the JSON number `version` equal
+to 1, a string `operationID` encoding 16 random bytes and a string
+`operation` from the table. Other fields are strings. Send only the listed
+fields, with no duplicates. All base64url strings use canonical unpadded
+encoding. All digests, including generation IDs, are 64 lowercase SHA-256
+hex digits. Serial numbers are positive decimal strings with no leading
+zero, never JSON numbers. TBS hashes cover the DER TBSCertificate.
+Landmark IDs encode binary Trust Anchor IDs as base64url.
+
+| `operation` | Additional request keys | Successful response fields beyond the envelope |
 | --- | --- | --- |
-| `putChallenge` | DNS name, RFC 8555 base64url token, account-key JWK thumbprint, exact key authorization, absolute expiry UTC; no private key | token and expiry acknowledged after in-memory publication |
-| `deleteChallenge` | DNS name and token; idempotent | token absent |
-| `installStandalone` | PEM private key, standalone PEM bundle, expected policy digest and canonical serial/TBS digest; byte fields base64url | active generation digest, serial, TBS digest, `standalone`, UTC activation time |
-| `attachRelative` | relative PEM bundle, expected active generation digest, authenticated landmark ID and canonical serial/TBS digest; byte fields base64url | active generation digest, serial, TBS digest, landmark ID, UTC activation time |
-| `status` | no additional data | current generation digest and public emission identity, or typed `unconfigured` / `unavailable` code |
+| `putChallenge` | `domain`, `token`, `thumbprint`, `authorization`, `expires` | None |
+| `deleteChallenge` | `domain`, `token` | None, deletion is idempotent |
+| `installStandalone` | `privateKey`, `standalone`, `policyDigest`, `expectedSerial`, `expectedTBSDigest` | Active generation |
+| `attachRelative` | `relative`, `expectedGeneration`, `expectedSerial`, `expectedTBSDigest`, `expectedLandmarkID` | Active generation including `landmarkID` |
+| `status` | None | Active generation when available |
 
-The operation result is an explicit typed success or stable error code. The
-wire frame is capped at 3 MiB, key at 64 KiB, each PEM bundle at 1 MiB and
-challenge authorization at 1 KiB; these are initial implementation bounds,
-not measured service capacity. There is one request per connection and a
-bounded deadline. The protocol does not log request bodies, keys or proofs.
-`putChallenge` validates the exact DNS name, token grammar, authorization
-against the supplied account-key JWK thumbprint and expiry; maximum pending
-tokens and lifetime are bounded. A wrong Host, path, method or expired token
-returns no authorization. Challenge state is deliberately volatile: after a
-restart the CLI must re-publish its still pending token before notifying ACME
-again. The CLI treats an ambiguous socket timeout as unknown, checks `status`
-or retries the same `operationID`, and never claims success without an ack.
+The reply envelope contains `version` (1), `operationID` and `code`.
+A malformed JSON request or unknown, duplicate or inappropriate field can
+return `invalid` with an empty operation ID. Otherwise match the echoed ID.
+Codes are `ok`, `invalid` (including invalid challenge data or capacity),
+`rejected` (credential refusal), `unconfigured` (no generation) and
+`unavailable` (including recovery or uncertain completion). An active
+generation contains `generation`, `serial`, `tbsDigest`, `activatedAt`
+(UTC RFC 3339), `stage` (`standalone` or `relative`) and, only for the
+relative stage, `landmarkID`. Activation time can change after recovery.
+Neither challenge reply echoes the token or expiry.
+
+`privateKey`, `standalone` and `relative` encode PEM bytes as base64url,
+limited after decoding to 64 KiB for the key and 1 MiB per bundle. Never log
+these frames. A token is base64url of at least 16 bytes and at most 128
+encoded characters. The SHA-256 JWK `thumbprint` encodes 32 bytes.
+`authorization` is the exact token, a dot and the thumbprint (≤1,024 bytes).
+Send `expires` in RFC 3339 UTC, strictly in the future and at most ten
+minutes ahead. Up to 16 tokens for the configured domain reside in memory.
+After restart republish pending challenges before notifying ACME. After
+an ambiguous credential operation, check `status` or retry the identical
+request with its original ID. A timeout cannot establish success or failure.
 
 `installStandalone` requires a pinned policy digest equal to the server's
 independently bootstrapped state; proof, signature, CRL, DNS, EKU, key and
@@ -143,13 +165,12 @@ and the active landmark. The caller-supplied digest is only an assertion to
 compare, never an authority to set trust. The server maintains its own policy
 and antirollback state files. Landmark acquisition uses
 `PublicDistributionClient.FetchTrustedSubtree`; it advances this state only
-after complete verification. Policy rotation is an explicit operator action:
-a higher version and exact digest arrive over the same protected channel as
-bootstrap, are validated, then applied with
-`truststate.Store.ApplyAuthenticated` after comparing the exact new bytes to
-the operator-supplied digest. A stale or same-version different
-policy is refused. Both programs load the new policy independently; no IPC
-install changes policy. Losing either or both state files blocks trust use
+after complete verification. The executable exposes subscriber mode,
+`bootstrap-trust` for initial trust and `sni-router`. The Bigfoot library
+provides `truststate.Store.ApplyAuthenticated`. This executable has no
+rotation or log-migration command and no IPC policy update. Bootstrap is
+not a rotation procedure. Do not remove anchors to force a migration.
+Losing either or both state files blocks trust use
 pending authenticated recovery; a fresh empty pair is never silently treated
 as a new trust domain. The documented backup procedure restores both files
 and a separately retained high-water digest; restoration of all domains to an
@@ -226,7 +247,34 @@ CA/landmark IDs and expiry, not a browser trust bootstrap or a transfer of
 the authenticated subtree. Chromium must independently authenticate the
 subtree before updating its persisted trust and ClientHello IDs.
 
+## Public static content
+
+Choose exactly one startup option. `--page-file` loads one private HTML file
+(up to 1 MiB) and serves only `/`. `--site-dir` pins a dedicated absolute
+directory and serves GET and HEAD for arbitrary static files. A trailing
+slash selects `index.html`. File types follow Go's extension lookup and
+the host MIME database. Unknown types download as `application/octet-stream`.
+The server never interprets templates or runs CGI. The browser policy allows
+same-origin stylesheets, fonts, images and media. Scripts, inline styles,
+forms and embedding remain blocked. A MIME type describes the response,
+independently of what the browser may execute.
+
+A wrong authority returns 421, disallowed methods on resources return 405,
+missing or unsafe paths return 404. Single byte ranges can return 206 or
+416. Files are opened beneath the pinned directory on every request.
+See [publication and isolation](INSTALL.md#publishing-static-content).
+HTTP-01, the IPC socket and trust state have no routes in the document tree.
+
 ## TLS, logging and operation
+
+`--max-https-connections` accepts 1–256, default 64. Each accepted TCP
+connection occupies a slot until close, including TLS negotiation and idle
+keep-alive. The kernel may queue additional connections. HTTP-01 has a
+separate cap of 64. The SNI router has a distinct shared budget.
+The subscriber requires a lowercase ASCII DNS name of 3–253 bytes with
+at least two labels of 1–63 bytes, alphanumeric ends and only letters,
+digits and interior hyphens. No trailing dot or IP literal is accepted.
+The IP comparison rules below concern the internal HTTPS component only.
 
 The HTTPS listener starts only after a valid generation is active, on an
 explicit TCP address. TLS 1.3 only, HTTP/1.1, no QUIC/HTTP/3 and session
@@ -318,13 +366,12 @@ under the same restricted UID in this version; compromise of that UID can
 replace the active key. A distinct UID protocol needs an explicit policy and
 is outside this contract.
 
-Bigfoot must publish a consumable fixed module revision and the public CA,
-mirror, trust policy and optional alternate endpoint. Until then, local
-development uses a workspace file outside the distributed repositories. The
-reference site's combined `/` and `/acme` HTTPS routing is a Bigfoot
-integration dependency: its ACME clients use a conventional TLS CA identity,
-while MTC capable browsers use the MTC page identity. This server is the
-subscriber application and does not implement that public front end.
+The [build instructions](INSTALL.md#development-build) and CI pin the
+available Bigfoot CA revision `75ec9b23455688fffd433292f70b2d0675afe067`.
+Use its workspace and replacements. Provision the CA, mirror, policy and
+alternate endpoint separately. For example, `site.example.test/` is the
+subscriber, while `acme.example.test/acme/{provisioner}/directory` belongs
+to the ACME service. Routing selects a TLS backend by SNI, never by URL.
 Automatic Chromium trust synchronization, global build trust roots and
 ClientHello construction belong to the separate browser work. They must be
 qualified together before the end-to-end public demonstration is claimed.

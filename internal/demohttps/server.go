@@ -1,7 +1,7 @@
 // Copyright 2026 BorealCryptosystems
 // SPDX-License-Identifier: Apache-2.0
 
-// Package demohttps serves one static page over TLS with MTC certificates.
+// Package demohttps serves static content over TLS with MTC certificates.
 // Relying parties must validate MTC proofs under their own trust policies.
 package demohttps
 
@@ -16,7 +16,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,7 +27,8 @@ import (
 	"golang.org/x/net/netutil"
 )
 
-const maxPageBytes = 1 << 20
+// MaxConnections matches the upper bound of the shared SNI router.
+const MaxConnections = 256
 
 const rejectedSNI = "<rejected>"
 
@@ -88,16 +88,16 @@ type helloPolicy struct {
 
 // NewStandalone serves one standalone MTC representation. The configured
 // policy supplies the independently selected CA ID and expected DNS name.
-// It validates startup inputs, copies the certificate, CA ID and page bytes, and
+// It validates startup inputs, copies the certificate and CA ID, shares the site, and
 // returns an error on invalid configuration. admit must be safe for concurrent
 // use and must reject superseded trust. onMetric is optional; when set,
 // it is called concurrently once per closed connection and should finish promptly.
 func NewStandalone(domain string, standalone mtctls.Certificate,
-	trust certificate.Trust, validUntil time.Time, page []byte,
+	trust certificate.Trust, validUntil time.Time, site *Site,
 	onMetric func(HandshakeMetric), admit func() bool,
 ) (*Server, error) {
 	return newServer(domain, standalone, nil, 0, trust, validUntil,
-		time.Time{}, page, onMetric, admit)
+		time.Time{}, site, onMetric, admit)
 }
 
 // NewBoth preloads both representations of one issuance. The landmark number
@@ -105,7 +105,7 @@ func NewStandalone(domain string, standalone mtctls.Certificate,
 // startup, byte ownership and callback rules as NewStandalone apply.
 func NewBoth(domain string, standalone, relative mtctls.Certificate,
 	landmarkNumber uint64, trust certificate.Trust, validUntil,
-	landmarkExpires time.Time, page []byte,
+	landmarkExpires time.Time, site *Site,
 	onMetric func(HandshakeMetric), admit func() bool,
 ) (*Server, error) {
 	relativeID, err := certificate.LandmarkTrustAnchorID(trust.CAID,
@@ -114,17 +114,17 @@ func NewBoth(domain string, standalone, relative mtctls.Certificate,
 		return nil, errors.New("invalid landmark trust anchor ID")
 	}
 	return newServer(domain, standalone, &relative, landmarkNumber,
-		trust, validUntil, landmarkExpires, page, onMetric, admit)
+		trust, validUntil, landmarkExpires, site, onMetric, admit)
 }
 
 func newServer(domain string, standalone mtctls.Certificate,
 	relative *mtctls.Certificate, landmarkNumber uint64,
-	trust certificate.Trust, validUntil, landmarkExpires time.Time, page []byte,
+	trust certificate.Trust, validUntil, landmarkExpires time.Time, site *Site,
 	onMetric func(HandshakeMetric), admit func() bool,
 ) (*Server, error) {
 	trust.CAID = bytes.Clone(trust.CAID)
 	if admit == nil || domain == "" || !isASCIIName(domain) ||
-		len(page) == 0 || len(page) > maxPageBytes ||
+		!site.Ready() ||
 		!validUntil.After(time.Now()) ||
 		(relative != nil && !landmarkExpires.After(time.Now())) ||
 		(trust.DNSName != "" && trust.DNSName != domain) ||
@@ -197,7 +197,7 @@ func newServer(domain string, standalone mtctls.Certificate,
 			WriteTimeout:      10 * time.Second,
 			IdleTimeout:       30 * time.Second,
 			MaxHeaderBytes:    8 << 10,
-			Handler:           tracedPage(pageHandler(domain, bytes.Clone(page))),
+			Handler:           tracedPage(site.Handler(domain)),
 			ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
 				if measured, ok := conn.(*measuredConn); ok {
 					return context.WithValue(ctx, connectionContextKey{}, measured)
@@ -426,36 +426,6 @@ func matchesSNI(requested, domain string) bool {
 		return true
 	}
 	return strings.EqualFold(requested, domain)
-}
-
-func pageHandler(domain string, page []byte) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		host, valid := authorityHost(r.Host)
-		if !valid || !sameDemoHost(host, domain) {
-			http.Error(w, "incorrect host", http.StatusMisdirectedRequest)
-			return
-		}
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Length", strconv.Itoa(len(page)))
-		w.WriteHeader(http.StatusOK)
-		if r.Method == http.MethodGet {
-			if _, err := w.Write(page); err != nil {
-				log.Print("MTC demo response write failed")
-			}
-		}
-	})
 }
 
 // DNS names and HTTP authorities use ASCII case matching. Controls and Unicode
@@ -736,15 +706,18 @@ func (l *tlsListener) Accept() (net.Conn, error) {
 	}, nil
 }
 
-// Serve handles at most 64 concurrent connections on the supplied listener.
+// Serve bounds accepted TCP connections, including handshakes and idle sessions on the supplied listener.
 // The caller must configure the listener address explicitly. It blocks until
 // the listener fails or Shutdown is called; normal shutdown returns
 // http.ErrServerClosed.
-func (s *Server) Serve(listener net.Listener) error {
+func (s *Server) Serve(listener net.Listener, limit int) error {
+	if limit < 1 || limit > MaxConnections {
+		return errors.New("invalid HTTPS connection limit")
+	}
 	if s == nil || listener == nil || s.tlsConfig.Load() == nil {
 		return errors.New("MTC HTTPS server or listener is not configured")
 	}
-	limited := netutil.LimitListener(listener, 64)
+	limited := netutil.LimitListener(listener, limit)
 	return s.httpServer.Serve(&tlsListener{Listener: limited, server: s})
 }
 

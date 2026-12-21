@@ -36,11 +36,12 @@ const (
 )
 
 type Manager struct {
-	Verifier    credential.Verifier
-	Store       *generation.Store
-	HTTPSListen string
-	Page        []byte
-	OnMetric    func(demohttps.HandshakeMetric)
+	Verifier            credential.Verifier
+	Store               *generation.Store
+	HTTPSListen         string
+	site                *demohttps.Site
+	maxHTTPSConnections int
+	OnMetric            func(demohttps.HandshakeMetric)
 
 	mu          contextMutex
 	current     atomic.Pointer[truststate.CRLHighWater]
@@ -63,17 +64,23 @@ type Manager struct {
 // New begins in a recovery-pending state. Installations are refused until
 // Restore has inspected the durable anchor and any prior generation.
 func New(verifier credential.Verifier, store *generation.Store,
-	httpsListen string, page []byte,
+	httpsListen string, maxConnections int, site *demohttps.Site,
 	onMetric func(demohttps.HandshakeMetric),
 ) (*Manager, error) {
 	if store == nil || verifier.State == nil || verifier.Domain == "" ||
-		httpsListen == "" || len(page) == 0 || len(page) > 1<<20 {
+		httpsListen == "" || !site.Ready() ||
+		maxConnections < 1 || maxConnections > demohttps.MaxConnections {
 		return nil, ErrActivation
 	}
 	return &Manager{
-		Verifier: verifier, Store: store, HTTPSListen: httpsListen,
-		Page: append([]byte(nil), page...), OnMetric: onMetric,
-		state: activationPending, failures: make(chan error, 1),
+		Verifier:            verifier,
+		Store:               store,
+		HTTPSListen:         httpsListen,
+		maxHTTPSConnections: maxConnections,
+		site:                site,
+		OnMetric:            onMetric,
+		state:               activationPending,
+		failures:            make(chan error, 1),
 	}, nil
 }
 
@@ -429,12 +436,12 @@ func (m *Manager) prepare(verified credential.Validated) (
 	if verified.Relative == nil {
 		server, err = demohttps.NewStandalone(m.Verifier.Domain,
 			verified.Standalone, verified.Trust, verified.ValidUntil,
-			m.Page, m.OnMetric, admit)
+			m.site, m.OnMetric, admit)
 	} else {
 		server, err = demohttps.NewBoth(m.Verifier.Domain,
 			verified.Standalone, *verified.Relative, verified.LandmarkNumber,
 			verified.Trust, verified.ValidUntil, verified.LandmarkExpires,
-			m.Page, m.OnMetric, admit)
+			m.site, m.OnMetric, admit)
 	}
 	if err != nil || m.server != nil {
 		return server, nil, err
@@ -473,7 +480,7 @@ func (m *Manager) start(prepared *demohttps.Server, listener net.Listener) {
 	m.server = prepared
 	m.listener = listener
 	go func() {
-		if err := prepared.Serve(listener); err != nil &&
+		if err := prepared.Serve(listener, m.maxHTTPSConnections); err != nil &&
 			!errors.Is(err, http.ErrServerClosed) {
 			m.mu.lock(context.Background())
 			m.current.Store(nil)

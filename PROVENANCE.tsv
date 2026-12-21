@@ -1,5 +1,5 @@
-destination	source repository	source path	source SHA-256	licence	status
-LICENSE	BorealCryptosystems/bigfoot-ca	LICENSE	638D1BD43F692158FC0EC9AEF72AF65F6C291DB7E2A59E7247D6716E1EFC968B	Apache-2.0	copied exactly
-internal/demohttps/server.go	BorealCryptosystems/bigfoot-ca	certificates/mtc/demohttps/server.go	2B9C704DFC712F4FEF77C94EF2CDA8F4C395E1F9E11BFAE00A5EA975D6353C96	Apache-2.0	adapted; source notice preserved
-internal/demohttps/server_test.go	BorealCryptosystems/bigfoot-ca	certificates/mtc/demohttps/server_test.go	4E36ED8040DE61F00017589E69C01C97BC9F1DE0DF9C3523D6BF3CF6B3AD91B3	Apache-2.0	adapted; source notice preserved
-internal/identity/bundle.go	BorealCryptosystems/bigfoot-ca	certificates/cmd/mtc-https-demo/main.go	54E4D734BED8B80D5DB62D8F9A0353C4DB558B01A95EC98292CE4C2CC226BF60	Apache-2.0	adapted PEM parsing; source notice preserved
+destination	source repository	source path	source SHA-256	licence	status	verified source revision
+LICENSE	BorealCryptosystems/bigfoot-ca	LICENSE	638D1BD43F692158FC0EC9AEF72AF65F6C291DB7E2A59E7247D6716E1EFC968B	Apache-2.0	copied with CRLF normalized to LF	9d2d79e7f98c65d92d14900ff34c1ab16b608a62
+internal/demohttps/server.go	BorealCryptosystems/bigfoot-ca	certificates/mtc/demohttps/server.go	2B9C704DFC712F4FEF77C94EF2CDA8F4C395E1F9E11BFAE00A5EA975D6353C96	Apache-2.0	adapted; source notice preserved	9d2d79e7f98c65d92d14900ff34c1ab16b608a62
+internal/demohttps/server_test.go	BorealCryptosystems/bigfoot-ca	certificates/mtc/demohttps/server_test.go	4E36ED8040DE61F00017589E69C01C97BC9F1DE0DF9C3523D6BF3CF6B3AD91B3	Apache-2.0	adapted; source notice preserved	9d2d79e7f98c65d92d14900ff34c1ab16b608a62
+internal/identity/bundle.go	BorealCryptosystems/bigfoot-ca	certificates/cmd/mtc-https-demo/main.go	54E4D734BED8B80D5DB62D8F9A0353C4DB558B01A95EC98292CE4C2CC226BF60	Apache-2.0	adapted PEM parsing; source notice preserved	9d2d79e7f98c65d92d14900ff34c1ab16b608a62

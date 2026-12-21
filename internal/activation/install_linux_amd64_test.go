@@ -110,9 +110,9 @@ func fetchPage(t *testing.T, m *Manager, der []byte, ids ...[]byte) {
 	response, err := http.ReadResponse(bufio.NewReader(tls), request)
 	requireSuccess(t, err)
 	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, int64(len(m.Page)+1)))
+	body, err := io.ReadAll(io.LimitReader(response.Body, int64(len("test")+1)))
 	requireSuccess(t, err)
-	if response.StatusCode != http.StatusOK || !bytes.Equal(body, m.Page) {
+	if response.StatusCode != http.StatusOK || !bytes.Equal(body, []byte("test")) {
 		t.Fatal("wrong HTTPS page")
 	}
 }
@@ -199,4 +199,19 @@ func TestInstallOverUnixSocketAndRestart(t *testing.T) {
 			t.Fatal("lost the antirollback floor")
 		}
 	})
+}
+
+func TestIPCRefusesDamagedRetry(t *testing.T) {
+	d := newDistribution(t)
+	paths := newStatePaths(t)
+	req, _ := d.issue(t, 0)
+	d.publish(t, 1, d.now.Add(10*time.Minute), false)
+	m, digest := d.openManager(t, paths, true)
+	req.PolicyDigest = digest
+	requireSuccess(t, m.Restore(t.Context()))
+	socket := serveControl(t, m)
+	installed := exchange(t, socket, req, "ok")
+	version := filepath.Join(paths.state, "versions", installed.Generation+".json")
+	requireSuccess(t, os.WriteFile(version, []byte("damaged"), 0600))
+	exchange(t, socket, req, "unavailable")
 }

@@ -46,6 +46,8 @@ type options struct {
 	controlTimeout      time.Duration
 	httpsListen         string
 	pageFile            string
+	siteDir             string
+	maxHTTPSConnections int
 	credentialState     string
 	credentialAnchor    string
 	trustConfig         string
@@ -93,6 +95,9 @@ func parseOptions(args []string) (options, error) {
 	flags.DurationVar(&config.controlTimeout, "control-timeout", 0,
 		"control deadline through admission to durable commit")
 	flags.StringVar(&config.httpsListen, "https-listen", "", "explicit MTC HTTPS TCP address")
+	flags.IntVar(&config.maxHTTPSConnections, "max-https-connections", 64,
+		"maximum concurrent HTTPS connections (1–256)")
+	flags.StringVar(&config.siteDir, "site-dir", "", "dedicated public document root")
 	flags.StringVar(&config.pageFile, "page-file", "", "static HTML file")
 	flags.StringVar(&config.credentialState, "credential-state", "", "owner-only credential state directory")
 	flags.StringVar(&config.credentialAnchor, "credential-anchor", "", "independent credential anchor path")
@@ -114,9 +119,15 @@ func parseOptions(args []string) (options, error) {
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
 	}
+	if config.maxHTTPSConnections < 1 || config.maxHTTPSConnections > demohttps.MaxConnections {
+		return options{}, fmt.Errorf("--max-https-connections must be between 1 and %d", demohttps.MaxConnections)
+	}
+	if (config.pageFile == "") == (config.siteDir == "") {
+		return options{}, errors.New("specify exactly one of --page-file and --site-dir")
+	}
 	if flags.NArg() != 0 || config.domain == "" || config.httpListen == "" ||
 		config.controlSocket == "" || config.controlTimeout <= 0 ||
-		config.httpsListen == "" || config.pageFile == "" ||
+		config.httpsListen == "" ||
 		config.credentialState == "" || config.credentialAnchor == "" ||
 		config.trustConfig == "" || config.trustAnchor == "" ||
 		config.trustIdentity == "" || config.maxPolicyBytes <= 0 ||
@@ -144,10 +155,11 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("invalid subscriber DNS name: %w", err)
 	}
-	page, err := readPage(config.pageFile)
+	site, closeSite, err := openSite(config)
 	if err != nil {
 		return err
 	}
+	defer closeSite()
 	if err := checkTrustPaths(config.trustConfig, config.trustAnchor); err != nil {
 		return err
 	}
@@ -178,7 +190,7 @@ func run(ctx context.Context, args []string) error {
 		},
 	}
 	manager, err := activation.New(verifier, credentials,
-		config.httpsListen, page, func(metric demohttps.HandshakeMetric) {
+		config.httpsListen, config.maxHTTPSConnections, site, func(metric demohttps.HandshakeMetric) {
 			encoded, err := json.Marshal(metric)
 			if err == nil {
 				log.Printf("MTC HTTPS connection %s", encoded)

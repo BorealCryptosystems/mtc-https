@@ -20,8 +20,17 @@ import (
 	mtctls "github.com/BorealCryptosystems/bigfoot-ca/crypto/mtctls"
 )
 
+func testSite(t *testing.T, html []byte) *Site {
+	t.Helper()
+	site, err := NewPage(html)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return site
+}
+
 func TestStaticPageAndRefusals(t *testing.T) {
-	handler := pageHandler("demo.example.test", []byte("<h1>MTC</h1>"))
+	handler := testSite(t, []byte("<h1>MTC</h1>")).Handler("demo.example.test")
 	cases := []struct {
 		name   string
 		method string
@@ -91,7 +100,7 @@ func TestPageHostRejectsUnicodeAndPreservesASCIIAndIP(t *testing.T) {
 			request := httptest.NewRequest(http.MethodGet, "https://demo.example.test/", nil)
 			request.Host = test.host
 			response := httptest.NewRecorder()
-			pageHandler(test.domain, page).ServeHTTP(response, request)
+			testSite(t, page).Handler(test.domain).ServeHTTP(response, request)
 			if response.Code != test.status {
 				t.Fatalf("Host %q returned HTTP %d, want %d", test.host,
 					response.Code, test.status)
@@ -108,7 +117,7 @@ func TestPageHostRejectsUnicodeAndPreservesASCIIAndIP(t *testing.T) {
 
 func TestPageAbsoluteFormUsesTargetAuthority(t *testing.T) {
 	page := []byte("public MTC page")
-	server := httptest.NewServer(pageHandler("sdemo.example.test", page))
+	server := httptest.NewServer(testSite(t, page).Handler("sdemo.example.test"))
 	defer server.Close()
 	for _, test := range []struct {
 		name   string
@@ -174,7 +183,7 @@ func TestConnectionTraceAtCloseIncludesRequest(t *testing.T) {
 	request = request.WithContext(context.WithValue(request.Context(),
 		connectionContextKey{}, connection))
 	output := httptest.NewRecorder()
-	tracedPage(pageHandler("demo.example.test", []byte("page"))).
+	tracedPage(testSite(t, []byte("page")).Handler("demo.example.test")).
 		ServeHTTP(output, request)
 	if err := connection.Close(); err != nil {
 		t.Fatal(err)
@@ -364,7 +373,7 @@ func TestNewServerRejectsNonASCIIConfiguredDomainBeforeCertificate(t *testing.T)
 	for _, domain := range []string{"Kdemo.example.test", "demo.example.test\x01"} {
 		_, err := newServer(domain, mtctls.Certificate{}, nil, 0,
 			certificate.Trust{Purpose: x509.ExtKeyUsageServerAuth},
-			time.Now().Add(time.Hour), time.Time{}, []byte("page"), nil, func() bool { return true })
+			time.Now().Add(time.Hour), time.Time{}, testSite(t, []byte("page")), nil, func() bool { return true })
 		if err == nil || err.Error() != "invalid MTC demo server configuration" {
 			t.Fatalf("configured domain %q returned %v", domain, err)
 		}

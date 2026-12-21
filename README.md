@@ -5,7 +5,7 @@
 > Protocol details may change. Interoperability testing is still in progress.
 
 `mtc-https` is a small HTTPS server for exploring how **Merkle Tree Certificates
-(MTCs)** work in TLS 1.3. It serves a single static page. Two clients visiting
+(MTCs)** work in TLS 1.3. It serves a single HTML page or a [static site](INSTALL.md#publishing-static-content) that can be updated independently of the executable. Two clients visiting
 the same page can receive different representations of the same issued
 certificate, depending on the Trust Anchor IDs they advertise during the TLS
 handshake.
@@ -36,7 +36,7 @@ TLS record headers.
 ## How the components work together
 
 [Bigfoot CA](https://github.com/BorealCryptosystems/bigfoot-ca) issues the
-certificate. Boreal ACME
+certificate. [Boreal ACME](https://github.com/BorealCryptosystems/boreal-acme)
 manages the order, provides the HTTP-01 challenge response and installs the
 issued certificate and TLS private key over a local Unix socket.
 
@@ -50,7 +50,7 @@ rejects a replacement certificate. [Periodic CRL refresh](INSTALL.md#crl-refresh
 is optional and disabled by default. If the current CRL expires, new TLS
 handshakes fail until the server validates fresh evidence.
 
-Boreal Chromium
+[Boreal Chromium](https://github.com/BorealCryptosystems/boreal-chromium)
 is an experimental browser that lets you inspect the Trust Anchor IDs it
 advertised, the certificate it received and how it verified that certificate.
 The browser maintains its own trust configuration.
@@ -79,8 +79,12 @@ experiment uses these revisions of the IETF Internet-Drafts.
 - [Installation and operation](INSTALL.md) covers the development build,
   subscriber configuration, optional router and connection traces.
 
+- [Release notes](CHANGELOG.md), [contributing](CONTRIBUTING.md) and
+  [private security reports](SECURITY.md).
+
 ## License and provenance
 
 `mtc-https` is licensed under the [Apache License, Version 2.0](LICENSE).
 [PROVENANCE.tsv](PROVENANCE.tsv) lists the files adapted or copied from
-Bigfoot CA and the SHA-256 hashes of the original source files.
+Bigfoot CA with verified source revisions and original SHA-256 hashes.
+Distribute [third-party notices](THIRD_PARTY_NOTICES) with the binary.

@@ -303,8 +303,8 @@ func TestTrustPathsRefuseSharedOrOpenDirectory(t *testing.T) {
 	}
 }
 
-func TestOptionalCRLRefresh(t *testing.T) {
-	args := strings.Fields(`
+func subscriberArgs() []string {
+	return strings.Fields(`
  --domain example.test --http-listen :80 --https-listen :443 --page-file page
  --control-socket /run/test.sock --control-timeout 1s
  --credential-state /state --credential-anchor /anchor/high
@@ -313,6 +313,10 @@ func TestOptionalCRLRefresh(t *testing.T) {
  --max-active-landmarks 1 --max-tile-requests 1 --max-entry-bundle-bytes 1024
  --distribution-timeout 1s --max-checkpoint-age 1m --max-future-skew 0s
  --recovery-timeout 1s --recovery-interval 1s`)
+}
+
+func TestOptionalCRLRefresh(t *testing.T) {
+	args := subscriberArgs()
 	config, err := parseOptions(args)
 	if err != nil || config.crlRefreshInterval != 0 {
 		t.Fatalf("polling default: %v", err)

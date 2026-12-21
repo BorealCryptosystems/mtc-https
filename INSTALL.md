@@ -9,6 +9,17 @@ listener, follow the subscriber instructions below. If several services
 share one address, also read the [SNI router section](#sharing-tcp-443-with-acme-and-distribution-services)
 before choosing listener addresses.
 
+## Binary installation
+
+For a published Linux/amd64 release, obtain the binary, its corresponding
+service template, LICENSE and THIRD_PARTY_NOTICES from the same release.
+Verify the release authenticity and compare `sha256sum mtc-web-server` with
+an independently authenticated digest before executing it. Stop if the
+artifact or verification material is unavailable or mismatched. The following
+steps assume the verified executable is in the current directory and the
+matching unit is under `packaging/systemd/`. A source build produces the
+same layout. Continue with [subscriber setup](#subscriber-process).
+
 ## Development build
 
 Use Go 1.27.5 or later on Linux/amd64. The server uses Bigfoot CA's Go workspace,
@@ -19,7 +30,7 @@ Bigfoot CA checkout because `go work edit` changes its `go.work` file.
 ```sh
 git clone https://github.com/BorealCryptosystems/mtc-https.git server
 git clone https://github.com/BorealCryptosystems/bigfoot-ca.git bigfoot-ca
-git -C bigfoot-ca checkout --detach e6e1a3e6870c484dfe8c4fa56391e8111d297be2
+git -C bigfoot-ca checkout --detach 75ec9b23455688fffd433292f70b2d0675afe067
 cd server
 export GOWORK="$(cd ../bigfoot-ca && pwd)/go.work"
 export CGO_ENABLED=0 GOTOOLCHAIN=local
@@ -72,45 +83,119 @@ as `/tmp` is accepted for development. Credential generation holds directory
 descriptors across reads, writes, renames and syncs. The Unix socket bind and
 Bigfoot trust-state calls still use pathnames; a malicious process sharing
 the service UID can replace its own directories between validation and use.
-Run no unrelated process under that UID. This residual risk is not admitted
-for a public deployment.
+Run no unrelated process under that UID. A controlled public experiment requires a separate
+operator decision covering this exposure, recovery, log access and traffic
+limits. The project grants no public approval. Production is unsupported.
+
+On a fresh Linux host with systemd and useradd, check that the account and
+paths are unused. Stop on errors. Do not reuse an unrelated account or
+overwrite an existing installation. Supply the approved public policy and
+the initial HTML as local files. The CLI must share the service UID but
+must use independent trust state.
+
+```sh
+set -eu
+sudo useradd --system --user-group --no-create-home --home-dir /nonexistent \
+  --shell /usr/sbin/nologin mtc
+sudo install -o root -g root -m 0755 mtc-web-server /usr/local/bin/mtc-web-server
+sudo install -d -o root -g mtc -m 0750 /etc/mtc-web-server
+sudo install -o mtc -g mtc -m 0600 public-policy.json /etc/mtc-web-server/public-policy.json
+sudo install -o mtc -g mtc -m 0600 page.html /etc/mtc-web-server/page.html
+sudo install -d -o mtc -g mtc -m 0700 \
+  /var/lib/mtc-web-trust /var/lib/mtc-web-trust-anchor \
+  /var/lib/mtc-web-credential /var/lib/mtc-web-credential-anchor
+```
+
+Keep the separately authenticated identity, decimal version and expected
+lowercase SHA-256 in shell variables `TRUST_IDENTITY`, `POLICY_VERSION` and
+`POLICY_SHA256`. Never derive the expected value from an unverified file.
 
 Initialize trust once using a policy version, SHA-256 digest and trust-state
 identity authenticated through the operator's separate channel:
 
-```text
-mtc-web-server bootstrap-trust \
-  --trust-config /var/lib/mtc/trust-config/policy.db \
-  --trust-anchor /var/lib/mtc/trust-anchor/highwater.db \
-  --trust-identity CA-LOG-IDENTITY \
-  --policy-file /var/lib/mtc/input/public-policy.json \
-  --policy-version VERSION --policy-digest SHA256-LOWERCASE-HEX \
-  --max-policy-bytes POLICY-BOUND
+```sh
+sudo -u mtc /usr/local/bin/mtc-web-server bootstrap-trust \
+  --trust-config /var/lib/mtc-web-trust/policy.db \
+  --trust-anchor /var/lib/mtc-web-trust-anchor/highwater.db \
+  --trust-identity "${TRUST_IDENTITY:?}" \
+  --policy-file /etc/mtc-web-server/public-policy.json \
+  --policy-version "${POLICY_VERSION:?}" --policy-digest "${POLICY_SHA256:?}" \
+  --max-policy-bytes 1048576
 ```
 
-Then start the server with all network and resource bounds explicit:
+Use the same identity in the unit. Bootstrap does not rotate trust.
+The server does not expose policy replacement or log migration.
 
-```text
-mtc-web-server --domain subscriber.example.net \
-  --http-listen :80 --https-listen :443 \
-  --control-socket /run/mtc-web-server/control.sock --control-timeout 5s \
-  --page-file /var/lib/mtc/input/page.html \
-  --credential-state /var/lib/mtc/credential-state \
-  --credential-anchor /var/lib/mtc/credential-anchor/highwater \
-  --trust-config /var/lib/mtc/trust-config/policy.db \
-  --trust-anchor /var/lib/mtc/trust-anchor/highwater.db \
-  --trust-identity CA-LOG-IDENTITY \
-  --max-policy-bytes POLICY-BOUND \
-  --max-checkpoint-bytes CHECKPOINT-BOUND \
-  --max-landmark-bytes LANDMARK-BOUND \
-  --max-active-landmarks LANDMARK-COUNT \
-  --max-tile-requests TILE-COUNT \
-  --max-entry-bundle-bytes ENTRY-BOUND \
-  --distribution-timeout FETCH-TIMEOUT \
-  --max-checkpoint-age CHECKPOINT-AGE --max-future-skew CLOCK-SKEW \
-  --recovery-timeout RECOVERY-TIMEOUT \
-  --recovery-interval RECOVERY-INTERVAL
+### Configuration limits
+
+The [unit](packaging/systemd/mtc-web-server.service) is a complete argument
+example after replacing the domain and identity. Numeric resource limits are
+positive integers. Values in the unit are examples and must fit the policy.
+
+| Subscriber flag | Accepted range or maximum |
+| --- | --- |
+| `--max-https-connections` | 1–256 accepted TCP connections, default 64 |
+| `--max-policy-bytes` (also bootstrap), `--max-checkpoint-bytes` | 1–1,048,576 bytes each |
+| `--max-landmark-bytes` | 1–8,388,608 bytes |
+| `--max-active-landmarks` | 1–1,024 |
+| `--max-tile-requests` | 1–32,768 |
+| `--max-entry-bundle-bytes` | 1–67,108,864 bytes |
+| `--control-timeout`, `--distribution-timeout`, `--max-checkpoint-age`, `--recovery-timeout`, `--recovery-interval` | Positive Go duration |
+| `--max-future-skew` | Nonnegative Go duration |
+| `--crl-refresh-interval` | 0 or at least 1s |
+
+Durations fit signed 64-bit nanoseconds. Bootstrap `--policy-version` is a
+positive uint64. Use the canonical lowercase ASCII subscriber DNS name,
+not a trailing dot or an IP address. HTTPS read-header, read, write and idle
+timeouts are 5s, 10s, 10s and 30s. Headers have an 8 KiB configured limit.
+TLS negotiation and idle connections consume slots. A full listener may
+queue TCP connections in the kernel. To allow up to 256 on a shared
+listener, set both `--max-https-connections=256` and router
+`--max-connections=256`. Other routes consume the same frontend slots.
+Budget at least two socket descriptors per active relay and one socket
+plus an open file per active static transfer, in addition to service
+overhead. Measure the intended workload before promising a service level.
+
+### Publishing static content
+
+Choose exactly one option. The template's `--page-file` keeps one HTML
+file (1–1,048,576 bytes) in memory until restart. For independent content
+updates, replace that argument once with `--site-dir=/srv/mtc-site`.
+Use Linux 5.6 or newer with openat2 enabled. The service refuses this mode
+if confined lookup is unavailable. Keep the root on a trusted local
+filesystem separate from all credential, socket and trust directories.
+
+```sh
+sudo install -d -o root -g root -m 0755 /srv/mtc-site /srv/mtc-site/assets
+sudo install -o root -g root -m 0644 layout.css /srv/mtc-site/assets/.layout.next
+sudo mv -T /srv/mtc-site/assets/.layout.next /srv/mtc-site/assets/layout.css
+sudo install -o root -g root -m 0644 index.html /srv/mtc-site/.index.next
+sudo mv -T /srv/mtc-site/.index.next /srv/mtc-site/index.html
 ```
+
+Run as a single trusted publisher. Use the same pattern for any file,
+including images. Create public subdirectories first and keep the tree
+free of secrets, backups and untrusted writers. Use root or service UID
+ownership and no group/other write access. Files must be readable by the
+service. Publish new versioned assets first and HTML last. Keep older
+assets until previous pages no longer need them. Roll back by atomically
+renaming a staged previous version over the same filename. Never edit a
+live file in place. The server pins the root directory itself, so replacing
+that directory requires a restart. Replacing files inside it takes effect
+on the next request without a reload, rebuild or release. If an open
+file loses its last link before inspection, the server retries once with
+the same checks. Repeated replacement or deletion may still return 404.
+
+`/` and paths ending in `/` select `index.html`. There is no listing.
+Hidden path components, traversal, links, nested mounts, devices and FIFOs
+are unavailable. GET and HEAD use the extension and the host MIME database.
+Unrecognized types are downloads. Responses disable sniffing and caching.
+The browser may load same-origin CSS, images, fonts and media. Link an
+external stylesheet, for example `<link rel="stylesheet" href="/assets/layout.css">`.
+Scripts and inline styles are blocked even if a corresponding file can be
+downloaded. No server-side execution is provided. Files stream from the
+opened descriptor. The write deadline can interrupt slow or large transfers.
+Check the content type and page with a compatible MTC client after publication.
 
 ## CRL refresh
 
@@ -166,7 +251,8 @@ generation and is not a disk-integrity probe.
 If the local clock moves before the certificate's `NotBefore`, new TLS
 handshakes and the active `status` response are refused until time is valid
 again; the persisted generation is not rewritten.
-The control timeout covers socket I/O, waiting for the activation lock
+The initial IPC frame and write-half close have a fixed five-second deadline.
+The control timeout then covers response I/O, waiting for the activation lock
 and admission to the durable update. Blocking filesystem calls may finish
 later. After the anchor rename, the server completes or reconciles the
 update even if the client has timed out. Check status and retry the exact
@@ -202,6 +288,27 @@ static page at `/etc/mtc-web-server/page.html`. The unit grants only
 state directories, and sends connection traces to journald. It is not
 installed or enabled by this repository. Start it before requesting a
 certificate: HTTP-01 and the local socket work without an HTTPS identity.
+
+Copy the template to a local working file. Replace `SUBSCRIBER-DOMAIN`
+and `PINNED-CA-LOG-IDENTITY`, check all bounds and choose the content mode
+and listener addresses before installation. Keep the unit root-owned.
+
+```sh
+cp packaging/systemd/mtc-web-server.service ./mtc-web-server.service
+${EDITOR:-vi} ./mtc-web-server.service
+if grep -Eq 'SUBSCRIBER-DOMAIN|PINNED-CA-LOG-IDENTITY' ./mtc-web-server.service; then exit 1; fi
+sudo systemd-analyze verify ./mtc-web-server.service
+sudo install -o root -g root -m 0644 ./mtc-web-server.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now mtc-web-server.service
+sudo systemctl is-active mtc-web-server.service
+sudo journalctl -u mtc-web-server.service -n 20 --no-pager
+```
+
+The runtime directory appears on service start. Configure Boreal ACME to
+use `/run/mtc-web-server/control.sock` under UID `mtc`. Verify issuance
+and a full MTC handshake separately. An active process alone does not
+prove HTTPS is serving. Protect journal output and never post raw logs.
 
 ## Connection traces
 

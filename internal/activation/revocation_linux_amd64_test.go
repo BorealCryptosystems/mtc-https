@@ -36,6 +36,7 @@ import (
 	mtctls "github.com/BorealCryptosystems/bigfoot-ca/crypto/mtctls"
 	"github.com/BorealCryptosystems/mtc-https/internal/control"
 	"github.com/BorealCryptosystems/mtc-https/internal/credential"
+	"github.com/BorealCryptosystems/mtc-https/internal/demohttps"
 	"github.com/BorealCryptosystems/mtc-https/internal/generation"
 )
 
@@ -208,6 +209,8 @@ func (d *distribution) openManager(t *testing.T, paths statePaths, bootstrap boo
 	store, err := generation.Open(paths.state, paths.credentialAnchor)
 	requireSuccess(t, err)
 	t.Cleanup(func() { requireSuccess(t, store.Close()) })
+	site, err := demohttps.NewPage([]byte("test"))
+	requireSuccess(t, err)
 	manager, err := New(credential.Verifier{
 		State: state, Domain: "example.test", MaxPolicy: 1 << 20,
 		Distribution: transport.PublicDistributionClient{
@@ -215,7 +218,7 @@ func (d *distribution) openManager(t *testing.T, paths statePaths, bootstrap boo
 			MaxLandmarkBytes: 1 << 20, MaxActiveLandmarks: 4, MaxTileRequests: 16, MaxEntryBundleBytes: 1 << 20,
 			MaxCheckpointAge: time.Hour,
 		},
-	}, store, "127.0.0.1:0", []byte("test"), nil)
+	}, store, "127.0.0.1:0", demohttps.MaxConnections, site, nil)
 	requireSuccess(t, err)
 	t.Cleanup(func() { requireSuccess(t, manager.Shutdown(context.Background())) })
 	return manager, hex.EncodeToString(digest[:])
